@@ -85,3 +85,21 @@ CONF_DEV_TOKEN = "dev_token"
 #   for a specific alarm request without changing the saved config entry.
 ATTR_ALARM_CAUSE = "alarm_cause"
 ATTR_INSTRUCTIONS = "instructions"
+
+# Sensor events for the created alarm (see sensor_events.py).
+#
+# sensors:
+#   Entities that started the alarm.
+#
+# follow_sensors, follow_minutes, alarm_panel:
+#   Entities whose later changes are reported too, for how long, and the alarm
+#   panel that ends it when disarmed.
+#
+# triggered_by:
+#   "person" for an alarm somebody requested by hand, otherwise "sensor".
+ATTR_SENSORS = "sensors"
+ATTR_FOLLOW_SENSORS = "follow_sensors"
+ATTR_FOLLOW_MINUTES = "follow_minutes"
+ATTR_ALARM_PANEL = "alarm_panel"
+ATTR_TRIGGERED_BY = "triggered_by"
+TRIGGERED_BY_PERSON = "person"

@@ -135,6 +135,7 @@ The goal is to provide monitoring operators and first responders with clearer si
 * Token endpoint override support
 * Human-readable alarm cause support
 * Dispatch instruction injection support
+* Sensor events: Noonlight sees which sensor started an alarm and what others see afterwards
 * Webhook receiver support
 * Dispatch success/failure Home Assistant events
 * Fail-closed production/sandbox safety checks
@@ -296,7 +297,14 @@ Fired when alarm creation fails. A failed `noonlight.cancel_alarm` also fires th
 
 ### `noonlight_alarm_canceled`
 
-Fired when `noonlight.cancel_alarm` succeeds. Data: `alarm_id`, `api_endpoint`, `environment`.
+Fired once when an alarm is canceled. Data: `alarm_id`, `api_endpoint`, `environment`, and `source`:
+
+* `home_assistant`: `noonlight.cancel_alarm` succeeded.
+* `noonlight`: the status check found the alarm canceled, for example after you gave your PIN by phone. Only alarms with [sensor events](#sensor-events) are checked.
+
+### `noonlight_sensor_events`
+
+Fired for each upload of [sensor events](#sensor-events). Data: `alarm_id`, `success`, `events` (a list with `event_type`, `device_name` and `value`), and `error` if Noonlight did not accept them.
 
 ### `noonlight_webhook_received`
 
@@ -346,6 +354,40 @@ This fork was designed to support automation-driven workflows where dispatch beh
 ## Service: `noonlight.create_alarm`
 
 Creates an alarm request using the configured Noonlight dispatch endpoint or the optional per-request overrides. See the police, fire, medical, and sandbox examples below.
+
+### Sensor Events
+
+`alarm_cause` and `instructions` are fixed once the alarm exists. With the optional fields below, the integration also reports sensors through the Dispatch API ([`POST /alarms/{id}/events`](https://docs.noonlight.com/reference/post_alarms-alarm-id-events-1)): what started the alarm, and what other sensors see while it is active. Without `sensors` or `follow_sensors`, nothing changes. This needs a `/dispatch/v1` API endpoint; with another one, the alarm is created without sensor events and `noonlight_sensor_events` says so.
+
+| Field | Default | Notes |
+|---|---|---|
+| `sensors` | - | Entities that started the alarm. Sent as tripped, even if a door has closed again since, so list only sensors that did trip |
+| `triggered_by` | `sensor` | `person` if somebody requested the alarm by hand |
+| `follow_sensors` | - | Entities whose later changes are sent too. Motion that is detected when the alarm starts is included |
+| `follow_minutes` | `30` | How long to follow the sensors and check the alarm status. 0 to 120 |
+| `alarm_panel` | - | Stop following the sensors once this alarm panel is disarmed |
+
+```yaml
+action: noonlight.create_alarm
+data:
+  service: police
+  alarm_cause: Front door opened while the alarm was armed away
+  instructions: "Alarm permit #12345"
+  sensors:
+    - binary_sensor.front_door
+  follow_sensors:
+    - binary_sensor.kitchen_motion
+    - binary_sensor.back_door
+  alarm_panel: alarm_control_panel.home_alarm
+```
+
+**What can be sent.** `lock` entities, and `binary_sensor` entities with one of these device classes: `door`, `garage_door`, `opening`, `window`, `motion`, `moving`, `occupancy`, `presence`, `smoke`, `moisture`, `cold`, `connectivity`, `lock`. Any other entity is skipped with a warning in the log. Noonlight has no event for carbon monoxide, so describe it in `alarm_cause`; it is never sent as smoke. Noonlight receives the entity's name and ID, its area, and the device's model and manufacturer.
+
+**The alarm comes first.** Events are sent in the background after the alarm exists. A failure is logged and reported by `noonlight_sensor_events`; it never affects the alarm or its text, so keep describing the cause in `alarm_cause`. To keep the list useful, the integration does not send "motion cleared", sends motion of a sensor at most once a minute, and stops reporting any other sensor after 50 changes.
+
+**Status checks.** While it follows an alarm, the integration asks Noonlight for the alarm status every minute, and fires `noonlight_alarm_canceled` with `source: noonlight` if the alarm was canceled there. A later `noonlight.cancel_alarm` for that alarm then does nothing and is not a failure. Disarming `alarm_panel` stops the sensors, not the status checks, and does **not** cancel the alarm.
+
+**Restarts.** Restarting Home Assistant or reloading the integration ends the reporting, not the alarm.
 
 ## Service: `noonlight.cancel_alarm`
 
@@ -767,6 +809,31 @@ automation:
             Contact homeowner before dispatch if possible.
 ```
 
+#### Example With Sensor Events
+
+Alarmo lists the sensors that tripped in its `open_sensors` attribute:
+
+```yaml
+automation:
+  - alias: Trigger Noonlight From Alarmo
+    triggers:
+      - trigger: state
+        entity_id: alarm_control_panel.home_alarm
+        to: triggered
+    actions:
+      - variables:
+          tripped: "{{ (state_attr('alarm_control_panel.home_alarm', 'open_sensors') or {}).keys() | list }}"
+      - action: noonlight.create_alarm
+        data:
+          service: police
+          alarm_cause: "{{ tripped | map('state_attr', 'friendly_name') | join(', ') or 'Alarm triggered' }}"
+          sensors: "{{ tripped }}"
+          follow_sensors:
+            - binary_sensor.front_door
+            - binary_sensor.kitchen_motion
+          alarm_panel: alarm_control_panel.home_alarm
+```
+
 ### Smoke Alarm Example
 
 #### Simple Example
@@ -827,7 +894,7 @@ This integration is intentionally designed to integrate cleanly with broader Hom
 
 ## Automated Tests
 
-`tests/` holds automated tests for `noonlight.cancel_alarm`. They run against a mocked Noonlight Dispatch API and token broker on localhost, so they need no credentials and make no real Noonlight calls. CI runs them on every push and pull request (`.github/workflows/tests.yml`).
+`tests/` holds automated tests for `noonlight.cancel_alarm`, the sensor events, and the contact phone validation. They run against a mocked Noonlight Dispatch API and token broker on localhost, so they need no credentials and make no real Noonlight calls. CI runs them on every push and pull request (`.github/workflows/tests.yml`).
 
 ```bash
 pip install -r requirements_test.txt
