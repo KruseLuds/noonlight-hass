@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+* `noonlight.create_alarm` can report sensors to Noonlight as Dispatch API events: `sensors` (what started the alarm), `triggered_by`, and `follow_sensors` (what others see afterwards, for `follow_minutes` or until `alarm_panel` is disarmed).
+* `noonlight_sensor_events` event with the result of each upload.
+* `noonlight_alarm_canceled` is also fired when Noonlight itself canceled an alarm whose sensors are reported, and has a `source` (`home_assistant` or `noonlight`).
+
+### Notes
+
+* Without the new fields, `noonlight.create_alarm` behaves as before.
+* Events are sent in the background after the alarm exists. A failure never affects the alarm or its text.
+
 ## v1.1.0
 
 ### Added

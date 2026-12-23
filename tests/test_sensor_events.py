@@ -1,0 +1,698 @@
+"""Tests for the sensor events sent for a created alarm.
+
+Uses the fake Noonlight server of test_cancel_alarm.py. Every request to the
+events endpoint is checked against the rules Noonlight documents for it:
+https://docs.noonlight.com/reference/post_alarms-alarm-id-events-1
+"""
+import asyncio
+import re
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+from aiohttp import web
+from homeassistant.config_entries import ConfigEntries
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import category_registry as cr
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import floor_registry as fr
+from homeassistant.helpers import label_registry as lr
+import homeassistant.util.dt as dt_util
+from homeassistant.core import callback
+
+from custom_components.noonlight import sensor_events
+from test_cancel_alarm import PRODUCTION, SANDBOX, Harness as BaseHarness, run
+
+PLATFORM_V1 = "api.noonlight.com/platform/v1"  # accepts alarms, but no sensor events
+
+EVENT_TYPES = {"alarm.device.value_changed", "alarm.device.activated_alarm", "alarm.person.activated_alarm"}
+ATTRIBUTES = {
+    "contact": {"open", "closed"},
+    "freeze": {"detected", "cleared"},
+    "lock": {"locked", "unlocked"},
+    "motion": {"detected", "cleared"},
+    "network_connection": {"lost", "established"},
+    "smoke": {"detected", "clear"},
+    "water_leak": {"detected", "cleared"},
+}
+DOOR, MOTION, KITCHEN = "binary_sensor.door", "binary_sensor.office_motion", "binary_sensor.kitchen_motion"
+SMOKE, CO = "binary_sensor.smoke", "binary_sensor.co"
+PANEL = "alarm_control_panel.home"
+INTERNET = "binary_sensor.internet"
+CLASSES = {DOOR: "door", MOTION: "motion", KITCHEN: "motion", SMOKE: "smoke", CO: "carbon_monoxide",
+           INTERNET: "connectivity"}
+
+
+def check_events(body):
+    """Assert that a request body follows Noonlight's documentation."""
+    assert isinstance(body, list) and 1 <= len(body) <= 25
+    assert all(event not in body[:i] for i, event in enumerate(body)), "events must be unique"
+    for event in body:
+        assert set(event) == {"event_type", "event_time", "meta"} and event["event_type"] in EVENT_TYPES
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", event["event_time"])
+        meta = event["meta"]
+        assert set(meta) - {"device_id"} == {  # only the ID is optional
+            "attribute", "value", "device_name", "device_model", "device_manufacturer"}
+        assert all(isinstance(value, str) and value for value in meta.values())
+        assert meta["value"] in ATTRIBUTES[meta["attribute"]]
+
+
+@pytest.fixture(autouse=True)
+def fast(monkeypatch):
+    monkeypatch.setattr(sensor_events, "BATCH_DELAY", 0.05)
+    monkeypatch.setattr(sensor_events, "STATUS_INTERVAL", 0.2)
+    monkeypatch.setattr(sensor_events, "RETRY_DELAYS", (0.01, 0.01, 0.01))
+
+
+class Harness(BaseHarness):
+    async def __aenter__(self):
+        self.answers = []        # queued (status, body) for the events endpoint
+        self.posts = []          # accepted and refused event batches
+        self.alarm_status = (200, {"status": "ACTIVE"})
+        self.polls = 0
+        await super().__aenter__()
+        self.hass.config_entries = ConfigEntries(self.hass, {})
+        if hasattr(dr, "async_setup"):
+            dr.async_setup(self.hass)
+        # Together, like Home Assistant does: they wait for each other.
+        await asyncio.gather(
+            self.hass.config_entries.async_initialize(),
+            *(registry.async_load(self.hass) for registry in (ar, cr, dr, er, fr, lr)),
+        )
+        for entity_id in CLASSES:
+            self.set(entity_id, "off")
+
+        @callback
+        def record(event):
+            self.events.append((event.event_type, dict(event.data)))
+
+        self.hass.bus.async_listen("noonlight_sensor_events", record)
+        return self
+
+    def add_routes(self, app, env):
+        if env == PRODUCTION:
+            app.router.add_post(f"/{PLATFORM_V1}/alarms", self.fake.create)
+        app.router.add_post(f"/{env}/alarms/{{alarm_id}}/events", self.on_events)
+        app.router.add_get(f"/{env}/alarms/{{alarm_id}}/status", self.on_status)
+
+    async def on_events(self, request):
+        body = await request.json()
+        check_events(body)
+        self.posts.append((request.path, request.headers["Authorization"], body))
+        if not self.fake._auth_ok(request):
+            return web.json_response({"code": 401, "message": "Unauthorized"}, status=401)
+        status, answer = self.answers.pop(0) if self.answers else (201, None)
+        return web.json_response(answer, status=status) if answer else web.Response(status=status)
+
+    async def on_status(self, request):
+        self.polls += 1
+        if not self.fake._auth_ok(request):
+            return web.json_response({"code": 401, "message": "Unauthorized"}, status=401)
+        status, body = self.alarm_status
+        return web.json_response(body, status=status)
+
+    def set(self, entity_id, state, **attrs):
+        if entity_id in CLASSES:
+            attrs = {"device_class": CLASSES[entity_id], "friendly_name": entity_id[14:].replace("_", " ").title(), **attrs}
+        self.hass.states.async_set(entity_id, state, attrs)
+
+    async def alarm(self, n, **kwargs):
+        assert await n.create_alarm(alarm_types=["police"], alarm_cause="Office Motion",
+                                    instructions="Alarm Permit #1", **kwargs)
+
+    def slow_save(self, n, seconds):
+        """Let other tasks run while the alarm routes are being saved."""
+        save = n._async_save_alarm_routes
+
+        async def slow():
+            await asyncio.sleep(seconds)
+            return await save()
+
+        n._async_save_alarm_routes = slow
+
+    async def settle(self, seconds=0.15):
+        await asyncio.sleep(seconds)
+
+    def sent(self):
+        return [(e["event_type"].split(".")[1] + "." + e["event_type"].split(".")[2],
+                 e["meta"]["device_name"], e["meta"]["value"]) for _, _, body in self.posts for e in body]
+
+    def sent_at(self, index):
+        return dt_util.parse_datetime([e for _, _, body in self.posts for e in body][index]["event_time"])
+
+    def of(self, event_type):
+        return [d for t, d in self.events if t == event_type]
+
+
+def scenario(func):
+    """Run an async test body with a harness and an integration instance."""
+    def test(tmp_path):
+        async def go():
+            async with Harness(tmp_path) as h:
+                n = await h.integration()
+                await func(h, n)
+                n.async_stop_reporting()
+        run(go())
+    test.__name__ = func.__name__
+    test.__doc__ = func.__doc__
+    return test
+
+
+# --- the sensor that started the alarm ----------------------------------------
+
+@scenario
+async def test_trigger_is_sent_after_the_alarm_with_its_text_kept(h, n):
+    h.set(MOTION, "on")
+    await h.alarm(n, sensors=[MOTION])
+    await h.settle()
+    create = [r for r in h.fake.requests if r[0].endswith("/alarms")][-1][2]
+    assert create["instructions"] == {"entry": "Alarm cause is Office Motion. Alarm Permit #1"}
+    path, auth, body = h.posts[0]
+    assert path == f"/{PRODUCTION}/alarms/A1/events" and auth == "Bearer TOKEN1"
+    assert abs(h.sent_at(0) - h.hass.states.get(MOTION).last_changed) < timedelta(milliseconds=1)
+    assert h.sent() == [("device.activated_alarm", "Office Motion", "detected")]
+    assert h.of("noonlight_sensor_events")[0]["success"] is True
+
+
+@scenario
+async def test_door_that_closed_again_is_still_reported_as_open(h, n):
+    h.set(DOOR, "on")
+    h.set(DOOR, "off")
+    await h.settle()
+    before = dt_util.utcnow()
+    await h.alarm(n, sensors=DOOR)
+    await h.settle()
+    assert h.sent() == [("device.activated_alarm", "Door", "open")]
+    assert h.sent_at(0) >= before - timedelta(milliseconds=1)  # not when it closed
+
+
+@scenario
+async def test_person_request(h, n):
+    h.set(DOOR, "on")
+    await h.settle()
+    before = dt_util.utcnow()
+    await h.alarm(n, sensors=[DOOR], triggered_by="person")
+    await h.settle()
+    assert h.sent() == [("person.activated_alarm", "Door", "open")]
+    assert h.sent_at(0) >= before - timedelta(milliseconds=1)  # the request, not the door
+
+
+@scenario
+async def test_sensors_with_the_same_name_are_told_apart(h, n):
+    """Noonlight refuses a request with two identical events."""
+    windows = ["binary_sensor.window_1", "binary_sensor.window_2"]
+    for window in windows:
+        h.set(window, "on", device_class="window", friendly_name="Window")
+    await h.alarm(n, sensors=windows, triggered_by="person")
+    await h.settle()
+    assert [event["meta"]["device_id"] for event in h.posts[0][2]] == windows
+    assert h.of("noonlight_sensor_events")[0]["success"] is True
+
+
+@scenario
+async def test_carbon_monoxide_is_never_sent_as_something_else(h, n):
+    h.set(CO, "on")
+    await h.alarm(n, sensors=[CO])
+    await h.settle()
+    assert not h.posts
+    assert len(h.of("noonlight_alarm_created")) == 1
+
+
+@scenario
+async def test_connectivity_trips_when_the_connection_is_lost(h, n):
+    h.set(INTERNET, "on")
+    await h.alarm(n, sensors=[DOOR], follow_sensors=[INTERNET])
+    await h.settle()
+    h.set(INTERNET, "off")
+    await h.settle()
+    await h.alarm(n, sensors=[INTERNET])
+    await h.settle()
+    assert h.sent() == [("device.activated_alarm", "Door", "open"),     # "on" is not a trip
+                        ("device.value_changed", "Internet", "lost"),
+                        ("device.activated_alarm", "Internet", "lost")]
+
+
+def test_name_gets_the_room_and_device_fields(tmp_path, monkeypatch):
+    async def go():
+        async with Harness(tmp_path) as h:
+            area = ar.async_get(h.hass).async_create("Hall")
+            entity = SimpleNamespace(area_id=None, device_id="d1")
+            device = SimpleNamespace(area_id=area.id, model="Contact 2", manufacturer="ACME")
+            monkeypatch.setattr(sensor_events.er, "async_get", lambda hass:
+                                SimpleNamespace(async_get={DOOR: entity, MOTION: entity}.get))
+            monkeypatch.setattr(sensor_events.dr, "async_get", lambda hass:
+                                SimpleNamespace(async_get={"d1": device}.get))
+            build = lambda e: sensor_events.build_event(  # noqa: E731
+                h.hass, h.hass.states.get(e), sensor_events.EVENT_TYPE_SENSOR, tripped=True,
+                when=dt_util.utcnow())["meta"]
+            h.set(DOOR, "on")
+            h.set(MOTION, "on", friendly_name="Hall Motion")
+            assert build(DOOR) == {"attribute": "contact", "value": "open", "device_id": DOOR, "device_name": "Door (Hall)",
+                                   "device_model": "Contact 2", "device_manufacturer": "ACME"}
+            assert build(MOTION)["device_name"] == "Hall Motion"  # the room is already in the name
+            area2 = ar.async_get(h.hass).async_create("Den")
+            entity.area_id = area2.id
+            h.set(DOOR, "on", friendly_name="Garden Door")
+            assert build(DOOR)["device_name"] == "Garden Door (Den)"  # "den" is not a word in it
+            entity.device_id = None
+            assert build(DOOR)["device_model"] == build(DOOR)["device_manufacturer"] == "Unknown"
+    run(go())
+
+
+# --- following ----------------------------------------------------------------
+
+@scenario
+async def test_motion_during_the_entry_delay_is_sent_too(h, n):
+    h.set(DOOR, "on")
+    h.set(KITCHEN, "on")
+    await h.settle()
+    await h.alarm(n, sensors=[DOOR], follow_sensors=[DOOR, MOTION, KITCHEN])
+    await h.settle()
+    assert h.sent() == [("device.activated_alarm", "Door", "open"),
+                        ("device.value_changed", "Kitchen Motion", "detected")]
+    assert h.sent_at(1) - h.hass.states.get(KITCHEN).last_changed < timedelta(milliseconds=1)
+
+
+@scenario
+async def test_changes_are_followed_without_noise(h, n):
+    h.set(DOOR, "on")
+    await h.alarm(n, sensors=[DOOR], follow_sensors=[DOOR, MOTION, KITCHEN])
+    await h.settle()
+    h.posts.clear()
+    h.set(MOTION, "on")
+    h.set(MOTION, "off")            # motion cleared: noise
+    h.set(MOTION, "on")             # repeat within a minute: noise
+    h.set(DOOR, "off")
+    h.set(SMOKE, "on")              # not followed
+    await h.settle(0.3)
+    assert h.sent() == [("device.value_changed", "Office Motion", "detected"),
+                        ("device.value_changed", "Door", "closed")]
+
+
+@scenario
+async def test_sensor_that_was_unavailable_is_compared_with_its_last_value(h, n):
+    h.set(DOOR, "on")
+    await h.alarm(n, follow_sensors=[SMOKE, DOOR])
+    for entity_id in (SMOKE, DOOR):
+        h.set(entity_id, "unavailable")
+        h.set(entity_id, "on")      # new for the smoke detector, not for the door
+    await h.settle()
+    assert h.sent() == [("device.value_changed", "Smoke", "detected")]
+
+
+@scenario
+async def test_sensor_that_was_unavailable_from_the_start(h, n):
+    h.set(SMOKE, "unavailable")
+    h.set(DOOR, "unavailable")
+    await h.alarm(n, follow_sensors=[SMOKE, DOOR])
+    await h.settle()
+    h.set(SMOKE, "on")
+    h.set(DOOR, "off")              # normal: nothing to say
+    await h.settle()
+    assert h.sent() == [("device.value_changed", "Smoke", "detected")]
+
+
+@scenario
+async def test_change_while_the_alarm_is_being_created_is_sent(h, n):
+    h.fake.delay = 0.2              # the token broker takes its time
+    alarm = asyncio.create_task(h.alarm(n, sensors=[MOTION], follow_sensors=[DOOR]))
+    await h.settle(0.1)
+    h.set(DOOR, "on")
+    await alarm
+    await h.settle()
+    assert h.sent() == [("device.activated_alarm", "Office Motion", "detected"),
+                        ("device.value_changed", "Door", "open")]
+    assert abs(h.sent_at(1) - h.hass.states.get(DOOR).last_changed) < timedelta(milliseconds=1)
+
+
+@scenario
+async def test_trigger_door_that_closed_again_does_not_stay_open(h, n):
+    h.set(DOOR, "on")
+    h.set(DOOR, "off")
+    await h.alarm(n, sensors=[DOOR], follow_sensors=[DOOR])
+    await h.settle()
+    assert h.sent() == [("device.activated_alarm", "Door", "open"),
+                        ("device.value_changed", "Door", "closed")]
+    assert h.sent_at(0) < h.sent_at(1)
+
+
+@scenario
+async def test_motion_that_started_the_alarm_is_not_repeated_at_once(h, n):
+    h.set(MOTION, "on")
+    await h.alarm(n, sensors=[MOTION], follow_sensors=[MOTION])
+    h.set(MOTION, "off")
+    h.set(MOTION, "on")
+    await h.settle()
+    assert h.sent() == [("device.activated_alarm", "Office Motion", "detected")]
+
+
+@scenario
+async def test_alarm_is_announced_before_its_sensor_events(h, n):
+    n.config = {**n.config, "name2": "Second", "phone2": "15555550101"}
+    h.answers = [(400, {"code": 400, "key": "alarm_canceled", "message": "Bad Request"})]
+    secondary = n.client._post
+
+    async def slow(*args, **kwargs):
+        if args[0].endswith("/people"):
+            await asyncio.sleep(0.3)
+        return await secondary(*args, **kwargs)
+
+    n.client._post = slow
+    await h.alarm(n, sensors=[DOOR])
+    await h.settle()
+    order = [event for event, _ in h.events]
+    assert order[-3:] == ["noonlight_alarm_created", "noonlight_sensor_events", "noonlight_alarm_canceled"]
+
+
+@scenario
+async def test_open_window_at_the_start_is_not_reported_as_new(h, n):
+    """Its last_changed is recent after a restart, although nothing happened."""
+    h.set(DOOR, "on")
+    await h.alarm(n, sensors=[MOTION], follow_sensors=[DOOR])
+    await h.settle()
+    assert h.sent() == [("device.activated_alarm", "Office Motion", "detected")]
+
+
+@scenario
+async def test_last_state_of_a_door_is_always_sent(h, n):
+    await h.alarm(n, follow_sensors=[DOOR])
+    for state in ("on", "off", "on"):
+        h.set(DOOR, state)
+        await h.settle(0.002)
+    await h.settle()
+    assert [value for _, _, value in h.sent()] == ["open", "closed", "open"]
+
+
+def test_flapping_sensor_is_limited_and_logged_once(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(sensor_events, "MAX_CHANGES_PER_SENSOR", 4)
+
+    async def go():
+        async with Harness(tmp_path) as h:
+            n = await h.integration()
+            await h.alarm(n, follow_sensors=[DOOR, SMOKE])
+            for _ in range(5):
+                h.set(DOOR, "on")
+                await h.settle(0.002)
+                h.set(DOOR, "off")
+                await h.settle(0.002)
+            h.set(SMOKE, "on")
+            await h.settle()
+            assert [name for _, name, _ in h.sent()] == ["Door"] * 4 + ["Smoke"]
+            assert caplog.text.count("changes too often") == 1
+            n.async_stop_reporting()
+    run(go())
+
+
+@pytest.mark.parametrize("panel", [PANEL, PANEL.upper(), [PANEL]])
+def test_disarming_stops_the_sensors_but_not_the_status(tmp_path, panel):
+    async def go():
+        async with Harness(tmp_path) as h:
+            n = await h.integration()
+            await disarm(h, n, panel)
+            n.async_stop_reporting()
+    run(go())
+
+
+async def disarm(h, n, panel):
+    h.set(PANEL, "triggered")
+    h.set(MOTION, "on")
+    await h.alarm(n, sensors=[MOTION], follow_sensors=[DOOR], alarm_panel=panel)
+    await h.settle()
+    h.set(PANEL, "disarmed")
+    await h.settle(0)
+    h.set(DOOR, "on")               # the owner walks in
+    h.set(PANEL, "armed_away")
+    h.set(DOOR, "off")
+    polls = h.polls
+    await h.settle(0.5)
+    assert len(h.sent()) == 1 and h.polls > polls
+    assert not h.of("noonlight_alarm_canceled")
+
+
+@scenario
+async def test_nothing_is_followed_when_the_panel_is_already_disarmed(h, n):
+    h.set(PANEL, "disarmed")
+    h.set(KITCHEN, "on")
+    await h.alarm(n, follow_sensors=[DOOR, KITCHEN], alarm_panel=PANEL)
+    await h.settle()
+    h.set(DOOR, "on")
+    await h.settle()
+    assert not h.posts
+
+
+@scenario
+async def test_following_ends_with_the_time(h, n):
+    await h.alarm(n, follow_sensors=[DOOR], follow_minutes=0.2 / 60)
+    await h.settle(0.4)
+    assert not n._reporting
+    h.set(DOOR, "on")
+    await h.settle()
+    assert not h.posts
+
+
+@scenario
+async def test_more_than_25_changes_are_split(h, n):
+    names = [f"binary_sensor.window_{i}" for i in range(30)]
+    for name in names:
+        h.set(name, "off", device_class="window")
+    await h.alarm(n, follow_sensors=names)
+    await h.settle(0.05)
+    for name in names:
+        h.set(name, "on", device_class="window")
+    await h.settle(0.3)
+    assert [len(p[2]) for p in h.posts] == [25, 5]
+
+
+# --- the end of the alarm -----------------------------------------------------
+
+@scenario
+async def test_noonlight_cancel_is_noticed_once(h, n):
+    await h.alarm(n, sensors=[DOOR])
+    h.alarm_status = (200, {"status": "CANCELED"})
+    await h.settle(0.6)
+    canceled = h.of("noonlight_alarm_canceled")
+    assert len(canceled) == 1 and canceled[0]["source"] == "noonlight"
+    assert canceled[0]["environment"] == "production" and not n._reporting
+
+
+@scenario
+async def test_cancel_found_by_both_sides_is_announced_once(h, n):
+    """The status check finds the cancel while cancel_alarm waits for its answer."""
+    await h.alarm(n, sensors=[DOOR])
+    h.slow_save(n, 0.5)
+    h.fake.delay = 0.4
+    h.alarm_status = (200, {"status": "CANCELED"})
+    cancel = asyncio.create_task(n.cancel_alarm(alarm_id="A1"))
+    await h.settle(0.3)
+    assert h.polls == 1 and not cancel.done()
+    assert await cancel
+    await h.settle(0.6)
+    assert len(h.of("noonlight_alarm_canceled")) == 1 and not n._reporting
+
+
+@scenario
+async def test_own_cancel_stops_reporting(h, n):
+    await h.alarm(n, sensors=[DOOR], follow_sensors=[MOTION])
+    await h.settle()
+    h.posts.clear()
+    assert await n.cancel_alarm(alarm_id="A1")
+    h.alarm_status = (200, {"status": "CANCELED"})
+    h.set(MOTION, "on")
+    await h.settle(0.4)
+    assert not h.posts and not n._reporting
+    assert [c["source"] for c in h.of("noonlight_alarm_canceled")] == ["home_assistant"]
+
+
+@scenario
+async def test_failed_own_cancel_keeps_reporting(h, n):
+    await h.alarm(n, sensors=[DOOR], follow_sensors=[MOTION])
+    await h.settle()
+    assert not await n.cancel_alarm(alarm_id="A1", pin="9999")
+    h.posts.clear()
+    h.set(MOTION, "on")
+    await h.settle()
+    assert h.sent() == [("device.value_changed", "Office Motion", "detected")]
+
+
+@scenario
+async def test_event_refused_because_the_alarm_was_canceled(h, n):
+    h.answers = [(400, {"code": 400, "key": "alarm_canceled", "message": "Bad Request"})]
+    h.alarm_status = (200, {"status": "CANCELED"})
+    await h.alarm(n, sensors=[DOOR], follow_sensors=[MOTION])
+    await h.settle()
+    assert len(h.posts) == 1 and not n._reporting
+    assert len(h.of("noonlight_alarm_canceled")) == 1
+
+
+@scenario
+async def test_refused_event_is_enough_to_know_that_the_alarm_is_canceled(h, n):
+    h.answers = [(400, {"code": 400, "key": "alarm_canceled", "message": "Bad Request"})]
+    h.alarm_status = (500, {"message": "x"})
+    await h.alarm(n, sensors=[DOOR], follow_sensors=[MOTION])
+    await h.settle(0.5)
+    assert [c["source"] for c in h.of("noonlight_alarm_canceled")] == ["noonlight"]
+
+
+@scenario
+async def test_canceling_an_alarm_noonlight_canceled_is_no_failure(h, n):
+    h.alarm_status = (200, {"status": "CANCELED"})
+    await h.alarm(n, sensors=[DOOR])
+    await h.settle(0.5)
+    requests = len(h.fake.requests)
+    assert await n.cancel_alarm(alarm_id="A1")
+    assert len(h.fake.requests) == requests
+    assert not h.of("noonlight_alarm_failed") and len(h.of("noonlight_alarm_canceled")) == 1
+
+
+@scenario
+async def test_status_that_may_not_be_read_only_stops_polling(h, n):
+    h.alarm_status = (403, {"message": "Forbidden"})
+    await h.alarm(n, follow_sensors=[DOOR])
+    await h.settle(0.7)
+    assert h.polls == 1
+    h.set(DOOR, "on")
+    await h.settle()
+    assert h.sent() == [("device.value_changed", "Door", "open")]
+
+
+# --- failures never touch the alarm -------------------------------------------
+
+@scenario
+async def test_server_errors_are_retried(h, n):
+    h.answers = [(500, {"message": "x"}), (429, {"message": "x"})]
+    await h.alarm(n, sensors=[DOOR])
+    await h.settle()
+    assert len(h.posts) == 3
+    assert [e["success"] for e in h.of("noonlight_sensor_events")] == [True]
+
+
+@scenario
+async def test_refused_events_are_reported_and_not_repeated(h, n):
+    h.answers = [(400, {"code": 400, "key": "invalid_payload", "details": "bad"})]
+    await h.alarm(n, sensors=[DOOR], follow_sensors=[MOTION])
+    await h.settle()
+    result = h.of("noonlight_sensor_events")
+    assert len(h.posts) == 1 and result[0]["success"] is False and "invalid_payload" in result[0]["error"]
+    assert not h.of("noonlight_alarm_failed")
+    h.set(MOTION, "on")             # still following
+    await h.settle()
+    assert len(h.posts) == 2
+
+
+@scenario
+async def test_expired_token_is_renewed_once(h, n):
+    await h.alarm(n, follow_sensors=[DOOR])
+    h.fake.valid_tokens.discard("TOKEN1")
+    h.set(DOOR, "on")
+    await h.settle(0.3)
+    assert [p[1] for p in h.posts] == ["Bearer TOKEN1", "Bearer TOKEN2"]
+
+
+@scenario
+async def test_status_check_renews_an_expired_token_too(h, n):
+    await h.alarm(n, follow_sensors=[DOOR])
+    h.fake.valid_tokens.discard("TOKEN1")
+    h.alarm_status = (200, {"status": "CANCELED"})
+    await h.settle(0.6)
+    assert h.fake.issued == 2
+    assert [c["source"] for c in h.of("noonlight_alarm_canceled")] == ["noonlight"]
+
+
+@scenario
+async def test_token_that_stays_refused_is_not_renewed_forever(h, n):
+    h.fake._auth_ok = lambda request: not request.path.endswith(("/events", "/status"))
+    await h.alarm(n, sensors=[DOOR], follow_sensors=[MOTION])
+    h.set(MOTION, "on")
+    await h.settle(0.7)
+    assert h.fake.issued == 2 and h.polls == 1
+    assert [e["success"] for e in h.of("noonlight_sensor_events")] == [False, False]
+    assert not h.of("noonlight_alarm_failed")
+
+
+@scenario
+async def test_broker_that_is_down_for_a_moment_does_not_end_the_reporting(h, n):
+    await h.alarm(n, follow_sensors=[DOOR])
+    h.fake.valid_tokens.discard("TOKEN1")
+    route = n._alarm_routes["A1"]
+    broker, route["token_endpoint"] = route["token_endpoint"], f"{h.base}/no-such-endpoint"
+    h.set(DOOR, "on")
+    await h.settle(0.3)
+    route["token_endpoint"] = broker
+    h.set(DOOR, "off")
+    await h.settle(0.3)
+    assert [e["success"] for e in h.of("noonlight_sensor_events")] == [False, True]
+    assert h.posts[-1][1] == "Bearer TOKEN2"
+
+
+@scenario
+async def test_renewal_for_one_alarm_never_changes_the_token_of_the_next(h, n):
+    """A sandbox alarm may be created while a production token is renewed."""
+    await h.alarm(n, follow_sensors=[DOOR])
+    n.client.set_token(token="SBTOKEN")
+    h.fake.valid_tokens.discard("TOKEN1")
+    h.set(DOOR, "on")
+    await h.settle(0.3)
+    assert h.posts[-1][1] == "Bearer TOKEN2" and n.client._token == "SBTOKEN"
+
+
+@scenario
+async def test_endpoint_without_sensor_events_says_so(h, n):
+    await h.alarm(n, sensors=[DOOR], api_endpoint_override=h.url(PLATFORM_V1))
+    await h.settle()
+    result = h.of("noonlight_sensor_events")
+    assert len(result) == 1 and result[0]["success"] is False and "Dispatch API" in result[0]["error"]
+    assert len(h.of("noonlight_alarm_created")) == 1 and not n._reporting
+
+
+@scenario
+async def test_alarms_at_the_same_time_keep_their_own_sensors(h, n):
+    h.slow_save(n, 0.1)
+    await asyncio.gather(h.alarm(n, sensors=[DOOR]), h.alarm(n, sensors=[SMOKE]))
+    await h.settle()
+    assert sorted(path.split("/")[-2] for path, _, _ in h.posts) == ["A1", "A2"]
+
+
+@scenario
+async def test_sandbox_token_is_never_replaced(h, n):
+    assert await n.create_alarm(alarm_types=["police"], api_endpoint_override=h.url(SANDBOX),
+                                server_token_override="SBTOKEN", follow_sensors=[DOOR])
+    h.fake.valid_tokens.discard("SBTOKEN")
+    h.set(DOOR, "on")
+    await h.settle(0.3)
+    assert [p[1] for p in h.posts] == ["Bearer SBTOKEN"] and h.fake.issued == 0
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"sensors": 5}, {"sensors": ["binary_sensor.gone", None]}, {"sensors": {DOOR: "open"}},
+    {"sensors": "", "follow_sensors": []}, {"sensors": [DOOR], "follow_minutes": "soon"},
+    {"follow_sensors": [DOOR], "alarm_panel": "alarm_control_panel.gone"},
+])
+def test_odd_input_never_stops_the_alarm(tmp_path, kwargs):
+    async def go():
+        async with Harness(tmp_path) as h:
+            n = await h.integration()
+            await h.alarm(n, **kwargs)
+            await h.settle()
+            assert len(h.of("noonlight_alarm_created")) == 1
+            n.async_stop_reporting()
+    run(go())
+
+
+@pytest.mark.parametrize("kwargs", [{"alarm_panel": 5}, {"follow_sensors": 5}, {"follow_minutes": "soon"}])
+def test_bad_extra_fields_do_not_lose_the_trigger(tmp_path, kwargs):
+    async def go():
+        async with Harness(tmp_path) as h:
+            n = await h.integration()
+            await h.alarm(n, **{"sensors": [DOOR], "follow_sensors": [MOTION], **kwargs})
+            await h.settle()
+            assert h.sent() == [("device.activated_alarm", "Door", "open")]
+            n.async_stop_reporting()
+    run(go())
+
+
+@scenario
+async def test_without_sensors_nothing_changes(h, n):
+    await h.alarm(n)
+    await h.settle(0.3)
+    assert not h.posts and not h.polls and not n._reporting

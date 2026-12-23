@@ -37,7 +37,7 @@ from homeassistant.components import webhook
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ID, CONF_LATITUDE, CONF_LONGITUDE, CONF_PIN
 from homeassistant.core import DOMAIN as HOMEASSISTANT_DOMAIN
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -67,7 +67,12 @@ from .const import (
     CONF_TOKEN_ENDPOINT,
     CONF_ZIP,
     ATTR_ALARM_CAUSE,
+    ATTR_ALARM_PANEL,
+    ATTR_FOLLOW_MINUTES,
+    ATTR_FOLLOW_SENSORS,
     ATTR_INSTRUCTIONS,
+    ATTR_SENSORS,
+    ATTR_TRIGGERED_BY,
     CONST_ALARM_STATUS_ACTIVE,
     CONST_ALARM_STATUS_CANCELED,
     CONST_NOONLIGHT_HA_SERVICE_CANCEL_ALARM,
@@ -78,6 +83,14 @@ from .const import (
     EVENT_NOONLIGHT_ALARM_CREATED,
     EVENT_NOONLIGHT_TOKEN_REFRESHED,
     PLATFORMS,
+    TRIGGERED_BY_PERSON,
+)
+from .sensor_events import (
+    EVENT_NOONLIGHT_SENSOR_EVENTS,
+    SensorEventReporter,
+    last_values,
+    parse_entity_ids,
+    parse_follow_minutes,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -238,6 +251,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             api_endpoint_override=api_endpoint_override,
             token_endpoint_override=token_endpoint_override,
             server_token_override=server_token_override,
+            sensors=call.data.get(ATTR_SENSORS),
+            follow_sensors=call.data.get(ATTR_FOLLOW_SENSORS),
+            follow_minutes=call.data.get(ATTR_FOLLOW_MINUTES),
+            alarm_panel=call.data.get(ATTR_ALARM_PANEL),
+            triggered_by=call.data.get(ATTR_TRIGGERED_BY),
         )
 
     hass.services.async_register(
@@ -308,7 +326,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hass.data.pop(DOMAIN, None)
+        for integration in hass.data.pop(DOMAIN, {}).values():
+            integration.async_stop_reporting()
 
     return unload_ok
 
@@ -350,6 +369,14 @@ class NoonlightIntegration:
         # alarm_id -> (token, expires) used to create that alarm. Memory only:
         # tokens are never written to disk.
         self._alarm_tokens = {}
+
+        # alarm_id -> background task sending its sensor events. Memory only: a
+        # restart ends the reporting, never the alarm.
+        self._reporting = {}
+
+        # IDs of alarms the status check found canceled by Noonlight. Canceling
+        # one of them again is not a failure. Memory only, like the check.
+        self._canceled_by_noonlight = set()
 
         # Renew when less than two hours remain if a caller uses non-forced
         # token checking. Dispatch calls force renewal before creating an alarm.
@@ -435,32 +462,34 @@ class NoonlightIntegration:
                         token_endpoint_override,
                     )
 
-                data = {
-                    "id": self.config.get(CONF_ID),
-                    "secret": self.config.get(CONF_SECRET),
-                }
-                headers = {"Content-Type": "application/json"}
-
-                async with self._websession.post(
-                    path, json=data, headers=headers
-                ) as resp:
-                    token_response = await resp.json()
-
-                if "token" in token_response and "expires" in token_response:
-                    self._set_token_response(token_response)
-                    _LOGGER.debug("Token renewed successfully")
-                    async_dispatcher_send(self.hass, EVENT_NOONLIGHT_TOKEN_REFRESHED)
-                    return True
-
-                raise NoonlightException(
-                    "unexpected token_response: {}".format(token_response)
-                )
+                self._set_token_response(await self._async_request_token(path))
+                _LOGGER.debug("Token renewed successfully")
+                async_dispatcher_send(self.hass, EVENT_NOONLIGHT_TOKEN_REFRESHED)
+                return True
 
             except Exception:
                 _LOGGER.exception("Failed to renew Noonlight token")
                 return False
 
         return True
+
+    async def _async_request_token(self, endpoint):
+        """Return the response of a token endpoint. Changes nothing here."""
+        data = {
+            "id": self.config.get(CONF_ID),
+            "secret": self.config.get(CONF_SECRET),
+        }
+        headers = {"Content-Type": "application/json"}
+
+        async with self._websession.post(endpoint, json=data, headers=headers) as resp:
+            token_response = await resp.json()
+
+        if "token" in token_response and "expires" in token_response:
+            return token_response
+
+        raise NoonlightException(
+            "unexpected token_response: {}".format(token_response)
+        )
 
     def _set_token_response(self, token_response):
         """Normalize, store, and apply a token endpoint response."""
@@ -495,6 +524,11 @@ class NoonlightIntegration:
         api_endpoint_override=None,
         token_endpoint_override=None,
         server_token_override=None,
+        sensors=None,
+        follow_sensors=None,
+        follow_minutes=None,
+        alarm_panel=None,
+        triggered_by=None,
     ):
         """Create a Noonlight alarm.
 
@@ -513,7 +547,17 @@ class NoonlightIntegration:
         - Token renewal failure fires a Home Assistant failure event and stops
           the dispatch attempt.
         - Any API exception fires a Home Assistant failure event.
+
+        Sensor events (dispatch endpoints only, see sensor_events.py) are sent
+        in the background once the alarm exists:
+        - sensors started the alarm.
+        - follow_sensors are reported while they change, for follow_minutes or
+          until alarm_panel is disarmed.
+        - triggered_by "person" marks an alarm somebody requested by hand.
         """
+        started = dt_util.utcnow()
+        known = last_values(self.hass, follow_sensors)
+
         services = {}
         for alarm_type in alarm_types or ():
             if alarm_type in CONST_NOONLIGHT_SERVICE_TYPES:
@@ -753,6 +797,19 @@ class NoonlightIntegration:
             async_dispatcher_send(self.hass, EVENT_NOONLIGHT_ALARM_CREATED)
             self._fire_noonlight_event(EVENT_NOONLIGHT_ALARM_CREATED, event_data)
 
+            # After the created event, so that automations know the alarm first.
+            self._start_reporting(
+                event_data["alarm_id"],
+                api_endpoint=api_endpoint,
+                started=started,
+                known=known,
+                sensors=sensors,
+                follow_sensors=follow_sensors,
+                follow_minutes=follow_minutes,
+                alarm_panel=alarm_panel,
+                triggered_by=triggered_by,
+            )
+
             _LOGGER.info(
                 "Noonlight alarm initiated. id: %s status: %s environment: %s",
                 self._alarm.id,
@@ -769,6 +826,121 @@ class NoonlightIntegration:
             {**event_base, "error": msg},
         )
         return False
+
+    def _start_reporting(
+        self,
+        alarm_id,
+        *,
+        api_endpoint,
+        started,
+        known,
+        sensors,
+        follow_sensors,
+        follow_minutes,
+        alarm_panel,
+        triggered_by,
+    ):
+        """Start sending sensor events for a created alarm. Never raises."""
+        try:
+            sensors = parse_entity_ids(sensors)
+            follow_sensors = parse_entity_ids(follow_sensors)
+            route = self._alarm_routes.get(alarm_id)
+            if route is None or not (sensors or follow_sensors):
+                return
+
+            if "dispatch" not in api_endpoint:
+                error = "Sensor events need a Dispatch API endpoint (/dispatch/v1)"
+                _LOGGER.warning("%s. Alarm %s is active without them", error, alarm_id)
+                self._fire_noonlight_event(
+                    EVENT_NOONLIGHT_SENSOR_EVENTS,
+                    {"alarm_id": alarm_id, "success": False, "events": [], "error": error},
+                )
+                return
+
+            async def renew_token():
+                return await self._async_renew_alarm_token(alarm_id)
+
+            @callback
+            def canceled():
+                self._canceled_by_noonlight.add(alarm_id)
+                self._announce_cancel(alarm_id, source="noonlight")
+                self.hass.async_create_task(self._async_save_alarm_routes())
+
+            # Sandbox server tokens and dev tokens are never replaced.
+            renewable = route["token_source"] == "broker"
+            reporter = SensorEventReporter(
+                self.hass,
+                self._websession,
+                alarm_id=alarm_id,
+                api_endpoint=api_endpoint,
+                token=self._alarm_tokens[alarm_id][0],
+                renew_token=renew_token if renewable else None,
+                on_canceled=canceled,
+                started=started,
+                known=known,
+                sensors=sensors,
+                follow_sensors=follow_sensors,
+                follow_minutes=parse_follow_minutes(follow_minutes),
+                alarm_panel=next(iter(parse_entity_ids(alarm_panel)), None),
+                by_person=triggered_by == TRIGGERED_BY_PERSON,
+            )
+            task = self.hass.async_create_background_task(
+                reporter.async_run(), f"noonlight sensor events {alarm_id}"
+            )
+            self._reporting[alarm_id] = task
+            task.add_done_callback(lambda _: self._reporting.pop(alarm_id, None))
+        except Exception:
+            _LOGGER.exception(
+                "Could not start sensor events; Noonlight alarm %s remains active", alarm_id
+            )
+
+    def async_stop_reporting(self, alarm_id=None):
+        """Stop sending sensor events for one alarm, or for all of them."""
+        for key in [alarm_id] if alarm_id else list(self._reporting):
+            if task := self._reporting.pop(key, None):
+                task.cancel()
+
+    async def _async_renew_alarm_token(self, alarm_id):
+        """Return a new broker token for an existing alarm, or None.
+
+        Unlike check_api_token this leaves the shared client alone: another
+        alarm, maybe for another environment, may be being created right now.
+        """
+        route = self._alarm_routes.get(alarm_id)
+        if route is None:
+            return None
+        endpoint = route.get("token_endpoint") or self.config.get(CONF_TOKEN_ENDPOINT)
+        try:
+            async with asyncio.timeout(CANCEL_REQUEST_TIMEOUT.total_seconds()):
+                return (await self._async_request_token(endpoint))["token"]
+        except Exception:
+            _LOGGER.exception("Noonlight token renewal for alarm %s failed", alarm_id)
+            return None
+
+    @callback
+    def _announce_cancel(self, alarm_id, *, source):
+        """Forget a canceled alarm and announce it, exactly once.
+
+        ``source`` is "home_assistant" when noonlight.cancel_alarm got the
+        confirmation and "noonlight" when the status check found the alarm
+        canceled, for example after the owner gave the PIN by phone. Both can
+        find out at the same time. The caller saves the routes afterwards.
+        """
+        route = self._alarm_routes.pop(alarm_id, None)
+        self._alarm_tokens.pop(alarm_id, None)
+        if route is None:
+            return
+        _LOGGER.info("Noonlight alarm %s canceled (%s)", alarm_id, source)
+        async_dispatcher_send(self.hass, EVENT_NOONLIGHT_ALARM_CANCELED)
+        self._fire_noonlight_event(
+            EVENT_NOONLIGHT_ALARM_CANCELED,
+            {
+                "alarm_id": alarm_id,
+                "api_endpoint": route.get("api_endpoint"),
+                "environment": route.get("environment"),
+                "source": source,
+            },
+        )
 
     async def async_load_alarm_routes(self):
         """Load persisted cancel routes and drop expired ones."""
@@ -887,7 +1059,8 @@ class NoonlightIntegration:
 
         Fires ``noonlight_alarm_canceled`` only when Noonlight confirms
         (2xx with status CANCELED). Anything else fires
-        ``noonlight_alarm_failed`` with ``action: cancel``. Never raises.
+        ``noonlight_alarm_failed`` with ``action: cancel``, unless the status
+        check already found the alarm canceled by Noonlight. Never raises.
         """
         pin = pin or self.config.get(CONF_PIN)
         override = server_token_override.strip() if isinstance(server_token_override, str) else ""
@@ -912,6 +1085,10 @@ class NoonlightIntegration:
         }
 
         def fail(msg):
+            if alarm_id in self._canceled_by_noonlight:
+                # Nothing is left to cancel, and that was announced already.
+                _LOGGER.info("Noonlight alarm %s was already canceled", alarm_id)
+                return True
             _LOGGER.error(msg)
             self._fire_noonlight_event(
                 EVENT_NOONLIGHT_ALARM_FAILED,
@@ -1018,11 +1195,7 @@ class NoonlightIntegration:
         if not isinstance(response, dict) or response.get("status") != CONST_ALARM_STATUS_CANCELED:
             return fail(f"Noonlight did not confirm the cancellation. Response: {response}")
 
-        self._alarm_routes.pop(alarm_id, None)
-        self._alarm_tokens.pop(alarm_id, None)
+        self.async_stop_reporting(alarm_id)
+        self._announce_cancel(alarm_id, source="home_assistant")
         await self._async_save_alarm_routes()
-
-        _LOGGER.info("Noonlight alarm %s cancelled (%s)", alarm_id, event_base["environment"])
-        async_dispatcher_send(self.hass, EVENT_NOONLIGHT_ALARM_CANCELED)
-        self._fire_noonlight_event(EVENT_NOONLIGHT_ALARM_CANCELED, event_base)
         return True

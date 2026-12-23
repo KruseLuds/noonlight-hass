@@ -96,6 +96,66 @@ create_alarm:
       selector:
         text:
 
+    sensors:
+      name: Sensors That Started The Alarm
+      description: >-
+        Reported to Noonlight as sensor events once the alarm exists. Doors,
+        windows, motion, smoke, leaks, freeze, connectivity and locks are
+        supported. Carbon monoxide is not: describe it in Alarm Cause.
+      required: false
+      example: "binary_sensor.front_door"
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: binary_sensor
+            - domain: lock
+
+    follow_sensors:
+      name: Sensors To Follow
+      description: >-
+        Later changes of these sensors are reported to Noonlight as well, for
+        example motion in the kitchen after the front door opened.
+      required: false
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: binary_sensor
+            - domain: lock
+
+    follow_minutes:
+      name: Follow For
+      description: How long to report followed sensors and to check whether Noonlight canceled the alarm. Default 30.
+      required: false
+      example: 30
+      selector:
+        number:
+          min: 0
+          max: 120
+          unit_of_measurement: min
+
+    alarm_panel:
+      name: Alarm Panel
+      description: Stop reporting followed sensors once this alarm panel is disarmed.
+      required: false
+      example: "alarm_control_panel.home"
+      selector:
+        entity:
+          filter:
+            - domain: alarm_control_panel
+
+    triggered_by:
+      name: Triggered By
+      description: Whether the sensors raised the alarm on their own or a person requested it. Default sensor.
+      required: false
+      example: "sensor"
+      selector:
+        select:
+          options:
+            - "sensor"
+            - "person"
+
 cancel_alarm:
   name: Cancel Alarm
   description: >-
