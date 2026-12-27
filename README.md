@@ -135,6 +135,7 @@ The goal is to provide monitoring operators and first responders with clearer si
 * Token endpoint override support
 * Human-readable alarm cause support
 * Dispatch instruction injection support
+* Sensor events: Noonlight sees which sensor started an alarm and what others see afterwards
 * Webhook receiver support
 * Dispatch success/failure Home Assistant events
 * Fail-closed production/sandbox safety checks
@@ -296,7 +297,14 @@ Fired when alarm creation fails. A failed `noonlight.cancel_alarm` also fires th
 
 ### `noonlight_alarm_canceled`
 
-Fired when `noonlight.cancel_alarm` succeeds. Data: `alarm_id`, `api_endpoint`, `environment`.
+Fired once when an alarm is canceled. Data: `alarm_id`, `api_endpoint`, `environment`, and `source`:
+
+* `home_assistant`: `noonlight.cancel_alarm` succeeded.
+* `noonlight`: the status check found the alarm canceled, for example after you gave your PIN by phone. Only alarms with [sensor events](#sensor-events) are checked.
+
+### `noonlight_sensor_events`
+
+Fired for each upload of [sensor events](#sensor-events). Data: `alarm_id`, `success`, `events` (a list with `event_type`, `device_name` and `value`), and `error` if Noonlight did not accept them.
 
 ### `noonlight_webhook_received`
 
@@ -346,6 +354,58 @@ This fork was designed to support automation-driven workflows where dispatch beh
 ## Service: `noonlight.create_alarm`
 
 Creates an alarm request using the configured Noonlight dispatch endpoint or the optional per-request overrides. See the police, fire, medical, and sandbox examples below.
+
+### Sensor Events
+
+`alarm_cause` and `instructions` are fixed once the alarm exists. With the optional fields below, the integration also reports sensors through the Dispatch API ([`POST /alarms/{id}/events`](https://docs.noonlight.com/reference/post_alarms-alarm-id-events-1)): what started the alarm, and what other sensors see while it is active.
+
+**Off by default.** Turn it on under Settings > Devices & services > Noonlight Enhanced > Configure > "Send sensor events to Noonlight". No reinstall and no new credentials are needed, and the change applies at once. While it is off, which includes every installation upgraded from an earlier version, the fields below are ignored: no sensor is watched, nothing is sent and no status is polled. The alarm is created exactly as before, and `noonlight_sensor_events` reports that sensor events are disabled. Turning it off also stops the reporting for alarms that are active.
+
+When it is on, only the sensors you name in a call are reported. Without `sensors` or `follow_sensors`, nothing changes. This needs a Dispatch API endpoint (one whose path ends in `/dispatch/v1`); with another one, the alarm is created without sensor events and `noonlight_sensor_events` says so.
+
+| Field | Default | Notes |
+|---|---|---|
+| `sensors` | - | Entities that started the alarm. Sent as tripped, even if a door has closed again since, so list only sensors that did trip |
+| `triggered_by` | `sensor` | `person` if somebody requested the alarm by hand |
+| `follow_sensors` | - | Entities whose later changes are sent too. Motion that is detected when the alarm starts is included |
+| `follow_minutes` | `30` | How long to follow the sensors and check the alarm status. 0 to 120 |
+| `alarm_panel` | - | Stop following the sensors once this alarm panel is disarmed. If it is still disarmed when the alarm exists, no sensors are followed |
+
+```yaml
+action: noonlight.create_alarm
+data:
+  service: police
+  alarm_cause: Front door opened while the alarm was armed away
+  instructions: "Alarm permit #12345"
+  sensors:
+    - binary_sensor.front_door
+  follow_sensors:
+    - binary_sensor.kitchen_motion
+    - binary_sensor.back_door
+  alarm_panel: alarm_control_panel.home_alarm
+```
+
+**What can be sent.** `lock` entities, and `binary_sensor` entities with one of these device classes: `door`, `garage_door`, `opening`, `window`, `motion`, `occupancy`, `smoke`, `moisture`, `cold`, `connectivity`, `lock`. Any other entity is skipped with a warning in the log.
+
+| Home Assistant | Noonlight attribute | Values |
+|---|---|---|
+| `door`, `garage_door`, `opening`, `window` | `contact` | `open` / `closed` |
+| `motion`, `occupancy` (a room occupancy sensor) | `motion` | `detected` (`cleared` is not sent) |
+| `smoke` | `smoke` | `detected` / `clear` |
+| `moisture` | `water_leak` | `detected` / `cleared` |
+| `cold` | `freeze` | `detected` / `cleared` |
+| `connectivity` | `network_connection` | `lost` (off) / `established` (on) |
+| `lock` entity, `lock` binary sensor | `lock` | `unlocked` / `locked` |
+
+Not sent on purpose: `carbon_monoxide` (Noonlight has no event for it; it is never sent as smoke), `heat` (no event either), `presence` (on means somebody is home, often a phone, which is not motion) and `moving` (a device that moves). For these and every other unsupported sensor, the alarm text is all Noonlight gets, so keep describing the cause in `alarm_cause` and keep your dispatch `instructions`.
+
+**What Noonlight receives.** For each reported sensor: its entity ID, its friendly name with the area name added when the name does not already contain it, the device's model and manufacturer (or "Unknown"), the attribute and value above, and the time. Nothing about sensors you did not name in the call.
+
+**The alarm comes first.** Events are sent in the background after the alarm exists. Changes of `follow_sensors` are recorded from the moment `noonlight.create_alarm` is called, so a door that opens and closes again while the alarm is being created is reported too. If `alarm_panel` is disarmed in that time, only the changes before that are sent. A failure is logged and reported by `noonlight_sensor_events`; it never affects the alarm or its text, so keep describing the cause in `alarm_cause`. Every failure, including an unexpected error, fires `noonlight_sensor_events` with `success: false` and an `error`. Following ends `follow_minutes` after the alarm exists. What the sensors saw until then gets at most 10 more seconds to arrive, retries included (counted from the end of the first events if those take longer), and is reported as failed otherwise; when the alarm is canceled, what was still waiting is dropped. Only the first events (what started the alarm) always get their full retries, up to about four minutes in the worst case. Noonlight's API has no way to recognise a repeated request, so an upload that is retried after a timeout may show the same event twice, with the same time. To keep the list useful, the integration does not send "motion cleared", sends motion of a sensor at most once a minute, and stops reporting any other sensor after 50 changes.
+
+**Status checks.** While it follows an alarm, the integration asks Noonlight for the alarm status every minute, and fires `noonlight_alarm_canceled` with `source: noonlight` if the alarm was canceled there. A later `noonlight.cancel_alarm` for that alarm then does nothing and is not a failure. Disarming `alarm_panel` stops the sensors, not the status checks, and does **not** cancel the alarm.
+
+**Restarts.** Reporting and status checks live in memory only. Restarting Home Assistant, reloading the integration or turning the option off ends them, not the alarm, and they do not resume. After a restart, a cancel made at Noonlight is no longer noticed. `noonlight.cancel_alarm` keeps working after a restart as before (see below).
 
 ## Service: `noonlight.cancel_alarm`
 
@@ -767,6 +827,31 @@ automation:
             Contact homeowner before dispatch if possible.
 ```
 
+#### Example With Sensor Events
+
+Alarmo lists the sensors that tripped in its `open_sensors` attribute:
+
+```yaml
+automation:
+  - alias: Trigger Noonlight From Alarmo
+    triggers:
+      - trigger: state
+        entity_id: alarm_control_panel.home_alarm
+        to: triggered
+    actions:
+      - variables:
+          tripped: "{{ (state_attr('alarm_control_panel.home_alarm', 'open_sensors') or {}).keys() | list }}"
+      - action: noonlight.create_alarm
+        data:
+          service: police
+          alarm_cause: "{{ tripped | map('state_attr', 'friendly_name') | join(', ') or 'Alarm triggered' }}"
+          sensors: "{{ tripped }}"
+          follow_sensors:
+            - binary_sensor.front_door
+            - binary_sensor.kitchen_motion
+          alarm_panel: alarm_control_panel.home_alarm
+```
+
 ### Smoke Alarm Example
 
 #### Simple Example
@@ -827,7 +912,7 @@ This integration is intentionally designed to integrate cleanly with broader Hom
 
 ## Automated Tests
 
-`tests/` holds automated tests for `noonlight.cancel_alarm`. They run against a mocked Noonlight Dispatch API and token broker on localhost, so they need no credentials and make no real Noonlight calls. CI runs them on every push and pull request (`.github/workflows/tests.yml`).
+`tests/` holds automated tests for `noonlight.cancel_alarm`, the sensor events, and the contact phone validation. They run against a mocked Noonlight Dispatch API and token broker on localhost, so they need no credentials and make no real Noonlight calls. CI runs them on every push and pull request (`.github/workflows/tests.yml`).
 
 ```bash
 pip install -r requirements_test.txt

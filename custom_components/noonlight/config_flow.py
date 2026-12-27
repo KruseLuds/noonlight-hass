@@ -10,6 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import selector
 
 from .const import (
+    CONF_SENSOR_EVENTS,
     CONF_ADDRESS_LINE1,
     CONF_ADDRESS_LINE2,
     CONF_API_ENDPOINT,
@@ -373,6 +374,11 @@ class NoonlightConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle the Noonlight config flow."""
 
     VERSION = 1
+
+    @staticmethod
+    def async_get_options_flow(config_entry):
+        """Return the options flow: settings that need no new credentials."""
+        return NoonlightOptionsFlow(config_entry)
 
     def __init__(self):
         """Initialize config flow state."""
@@ -746,4 +752,40 @@ class NoonlightConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self.hass, user_input, self._data
             ),
             errors=self._errors,
+        )
+
+
+class NoonlightOptionsFlow(config_entries.OptionsFlow):
+    """Options that can change without reconfiguring the integration.
+
+    Sensor events are off by default, also for installations that existed
+    before the option did. The integration applies a change at once, without a
+    reload.
+    """
+
+    def __init__(self, config_entry):
+        """Keep the entry. Older Home Assistant versions do not provide it."""
+        self._noonlight_entry = config_entry
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Show and save the options."""
+        if user_input is not None:
+            return self.async_create_entry(
+                data={
+                    **self._noonlight_entry.options,
+                    CONF_SENSOR_EVENTS: bool(user_input.get(CONF_SENSOR_EVENTS, False)),
+                }
+            )
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_SENSOR_EVENTS,
+                        default=bool(self._noonlight_entry.options.get(CONF_SENSOR_EVENTS, False)),
+                    ): selector.BooleanSelector(),
+                }
+            ),
         )

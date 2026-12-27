@@ -104,6 +104,7 @@ class Harness:
             app.router.add_post(f"/{env}/alarms", self.fake.create)
             app.router.add_post(f"/{env}/alarms/{{alarm_id}}/status", self.fake.status)
             app.router.add_post(f"/{env}/alarms/{{alarm_id}}/people", self.fake.secondary)
+            self.add_routes(app, env)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -130,6 +131,9 @@ class Harness:
         self.patch.stop()
         await self.session.close()
         await self.runner.cleanup()
+
+    def add_routes(self, app, env):
+        """Hook for tests that need more endpoints."""
 
     def url(self, env):
         return f"{self.base}/{env}"
@@ -175,7 +179,8 @@ def test_sandbox_alarm_cancelled_in_sandbox_with_its_token(tmp_path):
             assert auth == "Bearer SBTOKEN"
             assert body == {"status": "CANCELED", "pin": "1234"}
             assert await h.last_event() == ("noonlight_alarm_canceled", {
-                "alarm_id": alarm_id, "api_endpoint": h.url(SANDBOX), "environment": "sandbox"})
+                "alarm_id": alarm_id, "api_endpoint": h.url(SANDBOX), "environment": "sandbox",
+                "source": "home_assistant"})
     run(go())
 
 

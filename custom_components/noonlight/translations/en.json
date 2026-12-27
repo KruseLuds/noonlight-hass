@@ -23,7 +23,8 @@
           "secret": "Noonlight Secret",
           "api_endpoint": "Noonlight API Endpoint",
           "token_endpoint": "Token Endpoint",
-          "location_mode": "Location Mode"        }
+          "location_mode": "Location Mode"
+        }
       },
       "address": {
         "title": "Configure the Noonlight Enhanced - Address",
@@ -91,6 +92,19 @@
         "data_description": {
           "phone": "Include the country code, e.g. 15555555555 for a US number. Only the format is checked, not whether the country code or number is valid.",
           "phone2": "Include the country code, e.g. 15555555555 for a US number. Only the format is checked, not whether the country code or number is valid."
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Noonlight Enhanced options",
+        "data": {
+          "sensor_events": "Send sensor events to Noonlight"
+        },
+        "data_description": {
+          "sensor_events": "Off by default. When on, noonlight.create_alarm also sends the sensors named in its sensors and follow_sensors fields to Noonlight (Dispatch API only): entity ID, name, area, device model and manufacturer, and their changes for up to follow_minutes. While it follows an alarm it checks the alarm status once a minute. When off, those fields are ignored. Keep describing the alarm in alarm_cause and the instructions either way."
         }
       }
     }

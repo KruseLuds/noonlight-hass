@@ -81,12 +81,19 @@ def run_flow_test(tmp_path, body):
     async def go():
         hass = core.HomeAssistant(str(tmp_path))
         loader.async_setup(hass)
-        for reg in (category_registry, floor_registry, label_registry, area_registry,
-                    device_registry, entity_registry, issue_registry):
-            await reg.async_load(hass)
         hass.config.skip_pip = True
         hass.config_entries = config_entries.ConfigEntries(hass, {})
-        await hass.config_entries.async_initialize()
+        if hasattr(device_registry, "async_setup"):
+            # Newer Home Assistant versions set the device registry up before
+            # loading it, and load it together with the config entries: they
+            # wait for each other.
+            device_registry.async_setup(hass)
+        await issue_registry.async_load(hass)
+        await asyncio.gather(
+            hass.config_entries.async_initialize(),
+            *(reg.async_load(hass) for reg in (category_registry, floor_registry, label_registry,
+                                               area_registry, device_registry, entity_registry)),
+        )
 
         async def no_deps(*args, **kwargs):
             return None
