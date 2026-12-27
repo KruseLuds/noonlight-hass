@@ -171,7 +171,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     if DOMAIN not in config:
         return True
 
-    _LOGGER.debug("[async_setup] config: %s", config[DOMAIN])
+    # Never log the values: they include the secret, the PIN and contact details.
+    _LOGGER.debug("[async_setup] config fields: %s", sorted(config[DOMAIN]))
 
     # Inform the user that YAML setup is deprecated. The integration continues
     # to work, but users should eventually migrate to config-entry setup.
@@ -216,7 +217,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     using the token endpoint chosen by that service call.
     """
 
-    _LOGGER.debug("[init async_setup_entry] entry: %s", entry.data)
+    # Never log entry.data: it has the secret, the PIN and contact details.
+    _LOGGER.debug("[init async_setup_entry] entry_id: %s", entry.entry_id)
     noonlight_integration = NoonlightIntegration(hass, entry.data, entry.options)
     await noonlight_integration.async_load_alarm_routes()
 
@@ -328,7 +330,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload the Noonlight config entry and unregister runtime resources."""
-    _LOGGER.info("Unloading: %s", entry.data)
+    _LOGGER.info("Unloading entry_id: %s", entry.entry_id)
 
     webhook.async_unregister(hass, WEBHOOK_ID)
 
@@ -503,12 +505,24 @@ class NoonlightIntegration:
 
         async with self._websession.post(endpoint, json=data, headers=headers) as resp:
             token_response = await resp.json()
+            status = resp.status
 
-        if "token" in token_response and "expires" in token_response:
+        if (
+            isinstance(token_response, dict)
+            and "token" in token_response
+            and "expires" in token_response
+        ):
             return token_response
 
+        # The callers log this. The response may hold a valid token, so name its
+        # fields only.
         raise NoonlightException(
-            "unexpected token_response: {}".format(token_response)
+            "unexpected token_response: HTTP {}, {}".format(
+                status,
+                f"fields: {sorted(token_response)}"
+                if isinstance(token_response, dict)
+                else type(token_response).__name__,
+            )
         )
 
     def _set_token_response(self, token_response):
