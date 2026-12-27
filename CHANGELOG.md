@@ -22,6 +22,7 @@
 
 * `noonlight.create_alarm` no longer dispatches after the integration is disabled or removed. Before, it kept dispatching real alarms until Home Assistant restarted. It now fires `noonlight_alarm_failed`.
 * A token request that gets no answer within 20 seconds is repeated once. If that fails too, `noonlight_alarm_failed` fires after about 40 seconds instead of 5 minutes.
+* Alarms created at the same time no longer share a connection. Before, a sandbox alarm created while a real alarm was still waiting for its token could send the real alarm to the sandbox, where nobody responds, while Home Assistant reported it as a production alarm. The secondary contact could also be added to the other alarm, and `noonlight.cancel_alarm` could start with the other alarm's token.
 
 ## v1.1.0
 

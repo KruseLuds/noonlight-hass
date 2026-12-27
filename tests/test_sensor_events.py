@@ -8,7 +8,9 @@ import asyncio
 import re
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import noonlight
 import pytest
 from aiohttp import web
 from homeassistant.config_entries import ConfigEntries
@@ -365,16 +367,16 @@ async def test_motion_that_started_the_alarm_is_not_repeated_at_once(h, n):
 async def test_alarm_is_announced_before_its_sensor_events(h, n):
     n.config = {**n.config, "name2": "Second", "phone2": "15555550101"}
     h.answers = [(400, {"code": 400, "key": "alarm_canceled", "message": "Bad Request"})]
-    secondary = n.client._post
+    post = noonlight.NoonlightClient._post
 
-    async def slow(*args, **kwargs):
-        if args[0].endswith("/people"):
+    async def slow(self, path, *args, **kwargs):
+        if path.endswith("/people"):
             await asyncio.sleep(0.3)
-        return await secondary(*args, **kwargs)
+        return await post(self, path, *args, **kwargs)
 
-    n.client._post = slow
-    await h.alarm(n, sensors=[DOOR])
-    await h.settle()
+    with patch.object(noonlight.NoonlightClient, "_post", slow):
+        await h.alarm(n, sensors=[DOOR])
+        await h.settle()
     order = [event for event, _ in h.events]
     assert order[-3:] == ["noonlight_alarm_created", "noonlight_sensor_events", "noonlight_alarm_canceled"]
 
@@ -643,11 +645,19 @@ async def test_broker_that_is_down_for_a_moment_does_not_end_the_reporting(h, n)
 async def test_renewal_for_one_alarm_never_changes_the_token_of_the_next(h, n):
     """A sandbox alarm may be created while a production token is renewed."""
     await h.alarm(n, follow_sensors=[DOOR])
-    n.client.set_token(token="SBTOKEN")
+    n.config = {**n.config, "name2": "Second", "phone2": "15555550101"}
+    h.slow_save(n, 0.5)
+    test = asyncio.create_task(h.alarm(n, api_endpoint_override=h.url(SANDBOX), server_token_override="SBTOKEN"))
+    async with asyncio.timeout(5):
+        while h.fake.alarms < 2:
+            await asyncio.sleep(0.01)
     h.fake.valid_tokens.discard("TOKEN1")
     h.set(DOOR, "on")
     await h.settle(0.3)
-    assert h.posts[-1][1] == "Bearer TOKEN2" and n.client._token == "SBTOKEN"
+    assert h.posts[-1][1] == "Bearer TOKEN2" and not test.done()
+    await test
+    people = [(path, token) for path, token, _ in h.fake.requests if path.endswith("/people")]
+    assert [(SANDBOX in path, token) for path, token in people] == [(True, "Bearer SBTOKEN")]
 
 
 @scenario
