@@ -355,6 +355,10 @@ This fork was designed to support automation-driven workflows where dispatch beh
 
 Creates an alarm request using the configured Noonlight dispatch endpoint or the optional per-request overrides. See the police, fire, medical, and sandbox examples below.
 
+**When the integration is disabled or removed,** no alarm is dispatched. Until Home Assistant restarts, the action still exists and fires `noonlight_alarm_failed` instead. After a restart, Home Assistant reports it as an unknown action. If you still have `noonlight:` in `configuration.yaml`, delete that too before you remove the integration: a restart imports it again. Disabling the integration does not cancel alarms that are already active, and their webhook events no longer arrive. Until the restart, `noonlight.cancel_alarm` can still cancel them.
+
+**Token requests** that get no answer within 20 seconds are repeated once. If that fails too, `noonlight_alarm_failed` fires after about 40 seconds, so that an automation can notify somebody or try another way.
+
 ### Sensor Events
 
 `alarm_cause` and `instructions` are fixed once the alarm exists. With the optional fields below, the integration also reports sensors through the Dispatch API ([`POST /alarms/{id}/events`](https://docs.noonlight.com/reference/post_alarms-alarm-id-events-1)): what started the alarm, and what other sensors see while it is active.

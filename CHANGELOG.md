@@ -18,6 +18,11 @@
 
 * The configuration and the answers of the token endpoint are no longer written to the Home Assistant log. Before, the Noonlight secret, the cancellation PIN, contact names and phone numbers, and the address were logged on every unload or reload at level `info`, and on every start at level `debug`. An unexpected answer of the token endpoint was logged in full as an error, including a token if it had one. If you have shared a log with `info` or `debug` enabled for this integration, change the PIN and the secret.
 
+### Safety and reliability
+
+* `noonlight.create_alarm` no longer dispatches after the integration is disabled or removed. Before, it kept dispatching real alarms until Home Assistant restarted. It now fires `noonlight_alarm_failed`.
+* A token request that gets no answer within 20 seconds is repeated once. If that fails too, `noonlight_alarm_failed` fires after about 40 seconds instead of 5 minutes.
+
 ## v1.1.0
 
 ### Added
