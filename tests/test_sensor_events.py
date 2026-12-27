@@ -863,25 +863,24 @@ def test_presence_and_moving_are_not_sent_as_motion(tmp_path, device_class):
 
 @scenario
 async def test_change_in_the_last_moment_is_still_sent(h, n):
-    sensor_events.BATCH_DELAY = 0.3                 # longer than the time left (see fast)
-    await h.alarm(n, follow_sensors=[DOOR], follow_minutes=0.4 / 60)
-    await h.settle(0.25)
-    h.set(DOOR, "on")
+    sensor_events.BATCH_DELAY = 2                   # longer than the time left (see fast)
+    await h.alarm(n, follow_sensors=[DOOR], follow_minutes=1 / 60)
     await h.settle(0.5)
+    h.set(DOOR, "on")
+    await h.settle(1)
     assert h.sent() == [("device.value_changed", "Door", "open")] and not n._reporting
     assert [r["success"] for r in h.of("noonlight_sensor_events")] == [True]
 
 
 @scenario
 async def test_changes_are_not_lost_when_the_trigger_takes_all_the_time(h, n):
-    h.hang = 0.3
+    h.hang = 1.2
     h.set(MOTION, "on")
-    await h.alarm(n, sensors=[MOTION], follow_sensors=[DOOR, SMOKE], follow_minutes=0.2 / 60)
-    await h.settle(0.1)
+    await h.alarm(n, sensors=[MOTION], follow_sensors=[DOOR, SMOKE], follow_minutes=0.8 / 60)
+    await h.settle(0.3)
     h.set(DOOR, "on")                               # in time
-    await h.settle(0.15)
-    h.hang = 0
-    await h.settle(0.5)
+    h.hang = 0                                      # for the next request
+    await h.settle(1.4)
     assert h.sent() == [("device.activated_alarm", "Office Motion", "detected"),
                         ("device.value_changed", "Door", "open")]
     assert not n._reporting
@@ -890,12 +889,12 @@ async def test_changes_are_not_lost_when_the_trigger_takes_all_the_time(h, n):
 @scenario
 async def test_changes_that_cannot_be_sent_in_time_are_reported(h, n):
     h.hang = 3
-    await h.alarm(n, follow_sensors=[DOOR, SMOKE], follow_minutes=0.4 / 60)
+    await h.alarm(n, follow_sensors=[DOOR, SMOKE], follow_minutes=1 / 60)
     await h.settle(0.1)
     h.set(DOOR, "on")
-    await h.settle(0.15)                            # the door's request hangs
+    await h.settle(0.3)                             # the door's request hangs
     h.set(SMOKE, "on")
-    await h.settle(0.8)
+    await h.settle(1.3)
     results = h.of("noonlight_sensor_events")
     assert not n._reporting and not any(r["success"] for r in results)
     assert [e["device_name"] for r in results for e in r["events"]] == ["Door", "Smoke"]
@@ -1010,11 +1009,10 @@ async def test_panel_that_is_triggered_together_with_the_alarm(h, n):
     h.fake.delay = 0.2
     alarm = asyncio.create_task(h.alarm(n, follow_sensors=[DOOR], alarm_panel=PANEL))
     await h.settle(0.05)
-    h.set(PANEL, "disarmed", changed_by="somebody")  # only an attribute changes
-    h.set(PANEL, "triggered")
+    h.set(DOOR, "on")                               # before the panel knows
+    for state in ("unavailable", "disarmed", "triggered"):
+        h.set(PANEL, state)
     await alarm
-    await h.settle()
-    h.set(DOOR, "on")
     await h.settle()
     assert h.sent() == [("device.value_changed", "Door", "open")]
     h.set(PANEL, "disarmed")
@@ -1022,6 +1020,37 @@ async def test_panel_that_is_triggered_together_with_the_alarm(h, n):
     h.set(DOOR, "off")
     await h.settle()
     assert len(h.sent()) == 1
+
+
+@scenario
+async def test_panel_dropout_is_not_a_disarm_and_a_disarm_after_it_is(h, n):
+    h.set(PANEL, "disarmed")
+    await h.alarm(n, follow_sensors=[DOOR], alarm_panel=PANEL)
+    h.set(PANEL, "unavailable")
+    h.set(DOOR, "on")
+    await h.settle()
+    assert not h.posts                              # disarmed: nothing is followed
+    h.set(PANEL, "triggered")
+    await h.alarm(n, follow_sensors=[DOOR], alarm_panel=PANEL)
+    h.set(PANEL, "unavailable")
+    h.set(DOOR, "off")
+    await h.settle()
+    h.set(PANEL, "disarmed")
+    h.set(DOOR, "on")
+    await h.settle()
+    assert [value for _, _, value in h.sent()] == ["closed"]
+
+
+@scenario
+async def test_motion_counts_after_the_clock_was_set_back(h, n):
+    ahead = dt_util.utcnow().timestamp() + 600
+    attrs = {"device_class": "motion", "friendly_name": "Kitchen Motion"}
+    h.hass.states.async_set(KITCHEN, "on", attrs, timestamp=ahead)
+    await h.alarm(n, follow_sensors=[KITCHEN])
+    h.set(KITCHEN, "off")
+    h.set(KITCHEN, "on")
+    await h.settle()
+    assert len(h.sent()) == 2
 
 
 @scenario
@@ -1043,11 +1072,11 @@ async def test_motion_again_while_the_alarm_is_being_created(h, n):
 @scenario
 async def test_status_check_that_hangs_leaves_time_for_the_last_changes(h, n):
     h.status_hang = 3
-    await h.alarm(n, follow_sensors=[DOOR], follow_minutes=0.4 / 60)
-    await h.settle(0.3)
-    assert h.polls == 1                             # still waiting for the answer
-    h.set(DOOR, "on")
-    await h.settle(0.5)
+    await h.alarm(n, follow_sensors=[DOOR], follow_minutes=1 / 60)
+    while not h.polls:
+        await h.settle(0.02)
+    h.set(DOOR, "on")                               # the check still waits for its answer
+    await h.settle(1.2)
     assert h.sent() == [("device.value_changed", "Door", "open")] and not n._reporting
 
 

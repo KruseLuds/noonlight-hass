@@ -65,6 +65,8 @@ BINARY_SENSOR_ATTRIBUTES = {
     "connectivity": ("network_connection", "lost", "established"),
     "lock": ("lock", "unlocked", "locked"),
 }
+# States that say nothing about the entity.
+NO_STATE = ("unavailable", "unknown")
 # Every other class trips when the binary_sensor turns on.
 TRIPS_WHEN_OFF = {"connectivity"}
 
@@ -314,7 +316,7 @@ class SensorEventReporter:
         self._known = dict(recorder.known)  # entity_id -> last value, True if tripped
         self._deadline = None  # loop time after which nothing is sent anymore
         self._following = False
-        self._disarmed = False  # the panel was disarmed, which ends the following
+        self._panel_state = None  # last state the alarm panel really reported
         self._end = None  # loop time at which the following time is up
         self._changes = {}  # entity_id -> number of changes
         self._last_motion = {}  # entity_id -> time of the last motion sent
@@ -368,7 +370,7 @@ class SensorEventReporter:
             last = self._last_motion.get(entity_id)
             if not tripped or known or (
                 last is not None
-                and (state.last_changed - last).total_seconds() < MOTION_REPEAT_INTERVAL
+                and 0 <= (state.last_changed - last).total_seconds() < MOTION_REPEAT_INTERVAL
             ):
                 return None
             self._last_motion[entity_id] = state.last_changed
@@ -391,20 +393,16 @@ class SensorEventReporter:
     @callback
     def _state_changed(self, event):
         """Queue a change of a followed sensor, or stop once the panel is disarmed."""
-        if self.hass.loop.time() >= self._end:
+        if not self._following or self.hass.loop.time() >= self._end:
             return
         new = event.data["new_state"]
         if event.data["entity_id"] != self._alarm_panel:
-            if self._following:
-                self._queue_news(new)
-        elif new is None or self._disarmed:
-            return
-        elif new.state != "disarmed":
-            self._following = True
-        elif self._following:
-            # From here on the sensors see the people who disarmed the alarm.
-            self._following = False
-            self._disarmed = True
+            self._queue_news(new)
+        elif new is not None and new.state not in NO_STATE:
+            before, self._panel_state = self._panel_state, new.state
+            if new.state == "disarmed" and before != "disarmed":
+                # From here on the sensors see the people who disarmed the alarm.
+                self._following = False
 
     @callback
     def _queue_news(self, state):
@@ -427,21 +425,26 @@ class SensorEventReporter:
             return
         before = self._recorder.states
         panel = before.get(self._alarm_panel)
-        self._following = panel is None or panel.state != "disarmed"
-        if self._following:
-            # Motion that was detected at the time counts, even if it is over
-            # by now, and so does a door that started the alarm and was closed.
-            for entity_id in self._follow_sensors:
-                self._queue_news(before.get(entity_id))
-        # Then every change since, also one that was undone, and from here on
-        # every new one. In between, the panel may have been disarmed, or have
-        # been triggered together with the alarm.
-        self._recorder.async_hand_over(self._state_changed)
-        if not self._following:
-            self._recorder.async_close()
-            return
+        if panel is not None and panel.state not in NO_STATE:
+            self._panel_state = panel.state
+        if self._panel_state == "disarmed":
+            # Nothing to follow, unless the panel was triggered together with
+            # the alarm, for example by a panic button.
+            panel = self.hass.states.get(self._alarm_panel)
+            if panel is None or panel.state in ("disarmed", *NO_STATE):
+                self._recorder.async_close()
+                return
+        self._following = True
+        # Motion that was detected at the time counts, even if it is over by
+        # now, and so does a door that started the alarm and was closed.
         for entity_id in self._follow_sensors:
-            self._queue_news(self.hass.states.get(entity_id))
+            self._queue_news(before.get(entity_id))
+        # Then every change since, also one that was undone, and from here on
+        # every new one, until the panel is disarmed.
+        self._recorder.async_hand_over(self._state_changed)
+        if self._following:
+            for entity_id in self._follow_sensors:
+                self._queue_news(self.hass.states.get(entity_id))
 
     # ----- talking to Noonlight -----------------------------------------
 
