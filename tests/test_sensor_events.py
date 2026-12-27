@@ -74,6 +74,7 @@ class Harness(BaseHarness):
         self.alarm_status = (200, {"status": "ACTIVE"})
         self.polls = 0
         self.hang = 0            # seconds the events endpoint waits
+        self.status_hang = 0     # seconds the status endpoint waits
         await super().__aenter__()
         self.hass.config_entries = ConfigEntries(self.hass, {})
         if hasattr(dr, "async_setup"):
@@ -119,6 +120,7 @@ class Harness(BaseHarness):
 
     async def on_status(self, request):
         self.polls += 1
+        await asyncio.sleep(self.status_hang)
         if not self.fake._auth_ok(request):
             return web.json_response({"code": 401, "message": "Unauthorized"}, status=401)
         status, body = self.alarm_status
@@ -985,3 +987,92 @@ def test_broken_recorder_never_stops_the_alarm(tmp_path, monkeypatch):
             assert len(h.of("noonlight_alarm_created")) == 1
             assert [r["success"] for r in h.of("noonlight_sensor_events")] == [False]
     run(go())
+
+
+# --- the exact limits of following ------------------------------------------------
+
+@scenario
+async def test_change_after_the_time_is_never_sent(h, n):
+    h.hang = 0.4                                    # the trigger outlasts the following time
+    await h.alarm(n, sensors=[MOTION], follow_sensors=[DOOR], follow_minutes=0.1 / 60)
+    await h.settle(0.25)
+    h.set(DOOR, "on")                               # too late, while the request still runs
+    h.hang = 0
+    await h.settle(0.5)
+    assert h.sent() == [("device.activated_alarm", "Office Motion", "detected")]
+    assert not n._reporting
+
+
+@scenario
+async def test_panel_that_is_triggered_together_with_the_alarm(h, n):
+    """A panic button: the panel is still disarmed when the alarm is requested."""
+    h.set(PANEL, "disarmed")
+    h.fake.delay = 0.2
+    alarm = asyncio.create_task(h.alarm(n, follow_sensors=[DOOR], alarm_panel=PANEL))
+    await h.settle(0.05)
+    h.set(PANEL, "disarmed", changed_by="somebody")  # only an attribute changes
+    h.set(PANEL, "triggered")
+    await alarm
+    await h.settle()
+    h.set(DOOR, "on")
+    await h.settle()
+    assert h.sent() == [("device.value_changed", "Door", "open")]
+    h.set(PANEL, "disarmed")
+    h.set(PANEL, "armed_away")
+    h.set(DOOR, "off")
+    await h.settle()
+    assert len(h.sent()) == 1
+
+
+@scenario
+async def test_motion_again_while_the_alarm_is_being_created(h, n):
+    h.hass.states.async_set(KITCHEN, "on", {"device_class": "motion", "friendly_name": "Kitchen Motion"},
+                            timestamp=dt_util.utcnow().timestamp() - 1200)   # on for 20 minutes
+    h.fake.delay = 0.2
+    alarm = asyncio.create_task(h.alarm(n, follow_sensors=[KITCHEN]))
+    await h.settle(0.05)
+    h.set(KITCHEN, "off")
+    h.set(KITCHEN, "on")
+    again = h.hass.states.get(KITCHEN).last_changed
+    await alarm
+    await h.settle()
+    assert len(h.sent()) == 2 and h.sent_at(1) - h.sent_at(0) > timedelta(minutes=19)
+    assert abs(h.sent_at(1) - again) < timedelta(milliseconds=1)
+
+
+@scenario
+async def test_status_check_that_hangs_leaves_time_for_the_last_changes(h, n):
+    h.status_hang = 3
+    await h.alarm(n, follow_sensors=[DOOR], follow_minutes=0.4 / 60)
+    await h.settle(0.3)
+    assert h.polls == 1                             # still waiting for the answer
+    h.set(DOOR, "on")
+    await h.settle(0.5)
+    assert h.sent() == [("device.value_changed", "Door", "open")] and not n._reporting
+
+
+@scenario
+async def test_trigger_that_disappears_while_the_alarm_is_being_created(h, n):
+    h.set(DOOR, "on")
+    h.fake.delay = 0.2
+    alarm = asyncio.create_task(h.alarm(n, sensors=[DOOR]))
+    await h.settle(0.05)
+    h.hass.states.async_remove(DOOR)
+    await alarm
+    await h.settle()
+    assert h.sent() == [("device.activated_alarm", "Door", "open")]
+
+
+@scenario
+async def test_closed_trigger_door_is_sent_as_closed_despite_a_disarm(h, n):
+    h.set(DOOR, "on")
+    h.set(DOOR, "off")                              # during the entry delay
+    h.set(PANEL, "triggered")
+    h.fake.delay = 0.2
+    alarm = asyncio.create_task(h.alarm(n, sensors=[DOOR], follow_sensors=[DOOR], alarm_panel=PANEL))
+    await h.settle(0.05)
+    h.set(PANEL, "disarmed")
+    await alarm
+    await h.settle()
+    assert [value for _, _, value in h.sent()] == ["open", "closed"]
+    assert h.sent_at(0) < h.sent_at(1)
