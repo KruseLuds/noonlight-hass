@@ -64,6 +64,7 @@ from .const import (
     CONF_PHONE2,
     CONF_SECRET,
     CONF_STATE,
+    CONF_SENSOR_EVENTS,
     CONF_TOKEN_ENDPOINT,
     CONF_ZIP,
     ATTR_ALARM_CAUSE,
@@ -88,7 +89,8 @@ from .const import (
 from .sensor_events import (
     EVENT_NOONLIGHT_SENSOR_EVENTS,
     SensorEventReporter,
-    last_values,
+    SensorRecorder,
+    is_dispatch_endpoint,
     parse_entity_ids,
     parse_follow_minutes,
 )
@@ -215,8 +217,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """
 
     _LOGGER.debug("[init async_setup_entry] entry: %s", entry.data)
-    noonlight_integration = NoonlightIntegration(hass, entry.data)
+    noonlight_integration = NoonlightIntegration(hass, entry.data, entry.options)
     await noonlight_integration.async_load_alarm_routes()
+
+    async def options_updated(hass, entry):
+        """Apply the options at once: no reload, so nothing else is touched."""
+        noonlight_integration.async_set_options(entry.options)
+
+    entry.async_on_unload(entry.add_update_listener(options_updated))
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = noonlight_integration
 
@@ -346,10 +354,15 @@ class NoonlightIntegration:
     Home Assistant event behavior used by this fork.
     """
 
-    def __init__(self, hass, conf):
+    def __init__(self, hass, conf, options=None):
         """Initialize the Noonlight runtime wrapper."""
         self.hass = hass
         self.config = conf
+
+        # Sensor events are opt-in (integration options, off by default). While
+        # off, the sensor fields of create_alarm are ignored: nothing is
+        # watched, sent or polled.
+        self.sensor_events_enabled = bool((options or {}).get(CONF_SENSOR_EVENTS, False))
 
         # Raw token response from the token broker/endpoint. The response is
         # normalized by _set_token_response so the expires value is a datetime.
@@ -395,6 +408,13 @@ class NoonlightIntegration:
         self.addcity = self.config.get(CONF_CITY, "")
         self.addstate = self.config.get(CONF_STATE, "")
         self.addzip = self.config.get(CONF_ZIP, "")
+
+    @callback
+    def async_set_options(self, options):
+        """Apply the integration options. Turning sensor events off stops them."""
+        self.sensor_events_enabled = bool((options or {}).get(CONF_SENSOR_EVENTS, False))
+        if not self.sensor_events_enabled:
+            self.async_stop_reporting()
 
     @property
     def latitude(self):
@@ -516,7 +536,31 @@ class NoonlightIntegration:
         """
         self.hass.bus.async_fire(event_type, event_data)
 
-    async def create_alarm(
+    async def create_alarm(self, *args, sensors=None, follow_sensors=None, alarm_panel=None, **kwargs):
+        """Create a Noonlight alarm. See _async_create_alarm.
+
+        With sensor events enabled and sensors given, the followed sensors are
+        recorded from now on, so that nothing that changes while the alarm is
+        being created is lost. The recording ends here unless reporting took
+        it over.
+        """
+        recorder = None
+        if self.sensor_events_enabled and (sensors or follow_sensors):
+            recorder = SensorRecorder(self.hass, follow_sensors, alarm_panel)
+        try:
+            return await self._async_create_alarm(
+                *args,
+                sensors=sensors,
+                follow_sensors=follow_sensors,
+                alarm_panel=alarm_panel,
+                recorder=recorder,
+                **kwargs,
+            )
+        finally:
+            if recorder is not None and not recorder.adopted:
+                recorder.async_close()
+
+    async def _async_create_alarm(
         self,
         alarm_types=[nl.NOONLIGHT_SERVICES_POLICE],
         alarm_cause=None,
@@ -529,6 +573,7 @@ class NoonlightIntegration:
         follow_minutes=None,
         alarm_panel=None,
         triggered_by=None,
+        recorder=None,
     ):
         """Create a Noonlight alarm.
 
@@ -548,16 +593,14 @@ class NoonlightIntegration:
           the dispatch attempt.
         - Any API exception fires a Home Assistant failure event.
 
-        Sensor events (dispatch endpoints only, see sensor_events.py) are sent
-        in the background once the alarm exists:
+        Sensor events (only when enabled in the options, dispatch endpoints
+        only, see sensor_events.py) are sent in the background once the alarm
+        exists:
         - sensors started the alarm.
         - follow_sensors are reported while they change, for follow_minutes or
           until alarm_panel is disarmed.
         - triggered_by "person" marks an alarm somebody requested by hand.
         """
-        started = dt_util.utcnow()
-        known = last_values(self.hass, follow_sensors)
-
         services = {}
         for alarm_type in alarm_types or ():
             if alarm_type in CONST_NOONLIGHT_SERVICE_TYPES:
@@ -801,8 +844,7 @@ class NoonlightIntegration:
             self._start_reporting(
                 event_data["alarm_id"],
                 api_endpoint=api_endpoint,
-                started=started,
-                known=known,
+                recorder=recorder,
                 sensors=sensors,
                 follow_sensors=follow_sensors,
                 follow_minutes=follow_minutes,
@@ -832,29 +874,40 @@ class NoonlightIntegration:
         alarm_id,
         *,
         api_endpoint,
-        started,
-        known,
+        recorder,
         sensors,
         follow_sensors,
         follow_minutes,
         alarm_panel,
         triggered_by,
     ):
-        """Start sending sensor events for a created alarm. Never raises."""
+        """Start sending sensor events for a created alarm. Never raises.
+
+        Every reason not to report fires a failed noonlight_sensor_events, so
+        automations see it.
+        """
+
+        def not_reported(error, level=logging.WARNING):
+            _LOGGER.log(level, "%s. Alarm %s is active without sensor events", error, alarm_id)
+            self._fire_noonlight_event(
+                EVENT_NOONLIGHT_SENSOR_EVENTS,
+                {"alarm_id": alarm_id, "success": False, "events": [], "error": error},
+            )
+
         try:
             sensors = parse_entity_ids(sensors)
             follow_sensors = parse_entity_ids(follow_sensors)
+            if not (sensors or follow_sensors):
+                return
+            if not self.sensor_events_enabled:
+                not_reported("Sensor events are disabled in the integration options")
+                return
             route = self._alarm_routes.get(alarm_id)
-            if route is None or not (sensors or follow_sensors):
+            if route is None or recorder is None:
                 return
 
-            if "dispatch" not in api_endpoint:
-                error = "Sensor events need a Dispatch API endpoint (/dispatch/v1)"
-                _LOGGER.warning("%s. Alarm %s is active without them", error, alarm_id)
-                self._fire_noonlight_event(
-                    EVENT_NOONLIGHT_SENSOR_EVENTS,
-                    {"alarm_id": alarm_id, "success": False, "events": [], "error": error},
-                )
+            if not is_dispatch_endpoint(api_endpoint):
+                not_reported("Sensor events need a Dispatch API endpoint (/dispatch/v1)")
                 return
 
             async def renew_token():
@@ -876,8 +929,7 @@ class NoonlightIntegration:
                 token=self._alarm_tokens[alarm_id][0],
                 renew_token=renew_token if renewable else None,
                 on_canceled=canceled,
-                started=started,
-                known=known,
+                recorder=recorder,
                 sensors=sensors,
                 follow_sensors=follow_sensors,
                 follow_minutes=parse_follow_minutes(follow_minutes),
@@ -887,12 +939,25 @@ class NoonlightIntegration:
             task = self.hass.async_create_background_task(
                 reporter.async_run(), f"noonlight sensor events {alarm_id}"
             )
+            recorder.adopted = True
             self._reporting[alarm_id] = task
-            task.add_done_callback(lambda _: self._reporting.pop(alarm_id, None))
-        except Exception:
+
+            @callback
+            def done(_):
+                # Also when the task is canceled before it ever ran.
+                recorder.async_close()
+                if self._reporting.get(alarm_id) is task:
+                    del self._reporting[alarm_id]
+
+            task.add_done_callback(done)
+        except Exception as err:
             _LOGGER.exception(
                 "Could not start sensor events; Noonlight alarm %s remains active", alarm_id
             )
+            try:
+                not_reported(f"Unexpected error: {type(err).__name__}", logging.DEBUG)
+            except Exception:
+                pass
 
     def async_stop_reporting(self, alarm_id=None):
         """Stop sending sensor events for one alarm, or for all of them."""

@@ -99,7 +99,9 @@ create_alarm:
     sensors:
       name: Sensors That Started The Alarm
       description: >-
-        Reported to Noonlight as sensor events once the alarm exists. Doors,
+        Only when "Send sensor events to Noonlight" is on in the integration
+        options (off by default); otherwise ignored. Reported to Noonlight as
+        sensor events once the alarm exists. Doors,
         windows, motion, smoke, leaks, freeze, connectivity and locks are
         supported. Carbon monoxide is not: describe it in Alarm Cause.
       required: false
@@ -115,7 +117,8 @@ create_alarm:
       name: Sensors To Follow
       description: >-
         Later changes of these sensors are reported to Noonlight as well, for
-        example motion in the kitchen after the front door opened.
+        example motion in the kitchen after the front door opened. Only when
+        sensor events are on in the integration options.
       required: false
       selector:
         entity:

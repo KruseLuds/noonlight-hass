@@ -357,7 +357,11 @@ Creates an alarm request using the configured Noonlight dispatch endpoint or the
 
 ### Sensor Events
 
-`alarm_cause` and `instructions` are fixed once the alarm exists. With the optional fields below, the integration also reports sensors through the Dispatch API ([`POST /alarms/{id}/events`](https://docs.noonlight.com/reference/post_alarms-alarm-id-events-1)): what started the alarm, and what other sensors see while it is active. Without `sensors` or `follow_sensors`, nothing changes. This needs a `/dispatch/v1` API endpoint; with another one, the alarm is created without sensor events and `noonlight_sensor_events` says so.
+`alarm_cause` and `instructions` are fixed once the alarm exists. With the optional fields below, the integration also reports sensors through the Dispatch API ([`POST /alarms/{id}/events`](https://docs.noonlight.com/reference/post_alarms-alarm-id-events-1)): what started the alarm, and what other sensors see while it is active.
+
+**Off by default.** Turn it on under Settings > Devices & services > Noonlight Enhanced > Configure > "Send sensor events to Noonlight". No reinstall and no new credentials are needed, and the change applies at once. While it is off, which includes every installation upgraded from an earlier version, the fields below are ignored: no sensor is watched, nothing is sent and no status is polled. The alarm is created exactly as before, and `noonlight_sensor_events` reports that sensor events are disabled. Turning it off also stops the reporting for alarms that are active.
+
+When it is on, only the sensors you name in a call are reported. Without `sensors` or `follow_sensors`, nothing changes. This needs a Dispatch API endpoint (one whose path ends in `/dispatch/v1`); with another one, the alarm is created without sensor events and `noonlight_sensor_events` says so.
 
 | Field | Default | Notes |
 |---|---|---|
@@ -381,13 +385,27 @@ data:
   alarm_panel: alarm_control_panel.home_alarm
 ```
 
-**What can be sent.** `lock` entities, and `binary_sensor` entities with one of these device classes: `door`, `garage_door`, `opening`, `window`, `motion`, `moving`, `occupancy`, `presence`, `smoke`, `moisture`, `cold`, `connectivity`, `lock`. Any other entity is skipped with a warning in the log. Noonlight has no event for carbon monoxide, so describe it in `alarm_cause`; it is never sent as smoke. Noonlight receives the entity's name and ID, its area, and the device's model and manufacturer.
+**What can be sent.** `lock` entities, and `binary_sensor` entities with one of these device classes: `door`, `garage_door`, `opening`, `window`, `motion`, `occupancy`, `smoke`, `moisture`, `cold`, `connectivity`, `lock`. Any other entity is skipped with a warning in the log.
 
-**The alarm comes first.** Events are sent in the background after the alarm exists. A failure is logged and reported by `noonlight_sensor_events`; it never affects the alarm or its text, so keep describing the cause in `alarm_cause`. To keep the list useful, the integration does not send "motion cleared", sends motion of a sensor at most once a minute, and stops reporting any other sensor after 50 changes.
+| Home Assistant | Noonlight attribute | Values |
+|---|---|---|
+| `door`, `garage_door`, `opening`, `window` | `contact` | `open` / `closed` |
+| `motion`, `occupancy` (a room occupancy sensor) | `motion` | `detected` (`cleared` is not sent) |
+| `smoke` | `smoke` | `detected` / `clear` |
+| `moisture` | `water_leak` | `detected` / `cleared` |
+| `cold` | `freeze` | `detected` / `cleared` |
+| `connectivity` | `network_connection` | `lost` (off) / `established` (on) |
+| `lock` entity, `lock` binary sensor | `lock` | `unlocked` / `locked` |
+
+Not sent on purpose: `carbon_monoxide` (Noonlight has no event for it; it is never sent as smoke), `heat` (no event either), `presence` (on means somebody is home, often a phone, which is not motion) and `moving` (a device that moves). For these and every other unsupported sensor, the alarm text is all Noonlight gets, so keep describing the cause in `alarm_cause` and keep your dispatch `instructions`.
+
+**What Noonlight receives.** For each reported sensor: its entity ID, its friendly name with the area name added when the name does not already contain it, the device's model and manufacturer (or "Unknown"), the attribute and value above, and the time. Nothing about sensors you did not name in the call.
+
+**The alarm comes first.** Events are sent in the background after the alarm exists. Changes of `follow_sensors` are recorded from the moment `noonlight.create_alarm` is called, so a door that opens and closes again while the alarm is being created is reported too. A failure is logged and reported by `noonlight_sensor_events`; it never affects the alarm or its text, so keep describing the cause in `alarm_cause`. Every failure, including an unexpected error, fires `noonlight_sensor_events` with `success: false` and an `error`. Following ends `follow_minutes` after the alarm exists, including any request or retry still running then; only the first events (what started the alarm) get their full retries (at most about two minutes). Noonlight's API has no way to recognise a repeated request, so an upload that is retried after a timeout may show the same event twice, with the same time. To keep the list useful, the integration does not send "motion cleared", sends motion of a sensor at most once a minute, and stops reporting any other sensor after 50 changes.
 
 **Status checks.** While it follows an alarm, the integration asks Noonlight for the alarm status every minute, and fires `noonlight_alarm_canceled` with `source: noonlight` if the alarm was canceled there. A later `noonlight.cancel_alarm` for that alarm then does nothing and is not a failure. Disarming `alarm_panel` stops the sensors, not the status checks, and does **not** cancel the alarm.
 
-**Restarts.** Restarting Home Assistant or reloading the integration ends the reporting, not the alarm.
+**Restarts.** Reporting and status checks live in memory only. Restarting Home Assistant, reloading the integration or turning the option off ends them, not the alarm, and they do not resume. After a restart, a cancel made at Noonlight is no longer noticed. `noonlight.cancel_alarm` keeps working after a restart as before (see below).
 
 ## Service: `noonlight.cancel_alarm`
 

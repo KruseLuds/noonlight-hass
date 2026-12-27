@@ -97,6 +97,9 @@ ATTR_INSTRUCTIONS = "instructions"
 #
 # triggered_by:
 #   "person" for an alarm somebody requested by hand, otherwise "sensor".
+#
+# CONF_SENSOR_EVENTS (integration option, off by default) enables all of it.
+CONF_SENSOR_EVENTS = "sensor_events"
 ATTR_SENSORS = "sensors"
 ATTR_FOLLOW_SENSORS = "follow_sensors"
 ATTR_FOLLOW_MINUTES = "follow_minutes"

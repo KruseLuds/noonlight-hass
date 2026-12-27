@@ -14,12 +14,14 @@ This module
 
 Nothing here may affect the alarm itself: it runs in a background task after
 the alarm exists, and every failure is logged and reported as an event only.
+Nothing here runs unless sensor events are enabled in the integration options.
 """
 
 import asyncio
 import logging
 import re
 from datetime import timezone
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -44,7 +46,10 @@ EVENT_NOONLIGHT_SENSOR_EVENTS = "noonlight_sensor_events"
 
 # binary_sensor device_class -> (Noonlight attribute, tripped value, normal
 # value). Classes that are not listed have no Noonlight attribute. That includes
-# carbon_monoxide: it must be described in the alarm text, never sent as smoke.
+# carbon_monoxide: it must be described in the alarm text, never sent as smoke,
+# and heat. Also left out on purpose: presence (on means somebody is home, often
+# a phone) and moving (a device that moves, e.g. a cover), which would mislead
+# as "motion detected". Occupancy is a room sensor, so it is sent as motion.
 _CONTACT = ("contact", "open", "closed")
 _MOTION = ("motion", "detected", "cleared")
 BINARY_SENSOR_ATTRIBUTES = {
@@ -53,9 +58,7 @@ BINARY_SENSOR_ATTRIBUTES = {
     "opening": _CONTACT,
     "window": _CONTACT,
     "motion": _MOTION,
-    "moving": _MOTION,
     "occupancy": _MOTION,
-    "presence": _MOTION,
     "smoke": ("smoke", "detected", "clear"),
     "moisture": ("water_leak", "detected", "cleared"),
     "cold": ("freeze", "detected", "cleared"),
@@ -78,8 +81,20 @@ REQUEST_TIMEOUT = 15
 RETRY_DELAYS = (2, 5, 15)
 
 
+_DISPATCH_PATH = re.compile(r"(?:^|/)dispatch/v\d+/?$")
+
+
 class AlarmCanceled(Exception):
     """Noonlight refused an event because the alarm is canceled."""
+
+
+def is_dispatch_endpoint(url):
+    """Return True for a Dispatch API base URL, the only API with sensor events."""
+    try:
+        parts = urlsplit(str(url).strip())
+    except ValueError:
+        return False
+    return bool(parts.scheme in ("http", "https") and _DISPATCH_PATH.search(parts.path))
 
 
 def parse_entity_ids(value):
@@ -194,6 +209,57 @@ def last_values(hass, entity_ids):
     return values
 
 
+class SensorRecorder:
+    """Record the followed sensors from before the alarm request on.
+
+    Creating the alarm takes a few seconds. A door that opens and closes again
+    in that time looks unchanged afterwards, so every change is kept and handed
+    to the reporter, which then takes over the same subscription: there is no
+    moment in which a change could be lost.
+    """
+
+    def __init__(self, hass, follow_sensors, alarm_panel=None):
+        """Take the snapshot and start recording. Never raises."""
+        self.started = dt_util.utcnow()
+        self.known = last_values(hass, follow_sensors)
+        self._events = []
+        self._sink = None
+        self._unsubscribe = None
+        self.adopted = False  # True once a reporter owns it
+        entity_ids = [*parse_entity_ids(follow_sensors), *parse_entity_ids(alarm_panel)[:1]]
+        if entity_ids:
+            try:
+                self._unsubscribe = async_track_state_change_event(
+                    hass, entity_ids, self._state_changed
+                )
+            except Exception:
+                _LOGGER.exception("Could not follow the sensors")
+
+    @callback
+    def _state_changed(self, event):
+        if self._sink is not None:
+            self._sink(event)
+        else:
+            self._events.append(event)
+
+    @callback
+    def async_hand_over(self, sink):
+        """Replay the recorded changes into sink, then send every new one there."""
+        events, self._events = self._events, []
+        for event in events:
+            sink(event)
+        self._sink = sink
+
+    @callback
+    def async_close(self):
+        """Stop recording. Safe to call more than once."""
+        self._sink = None
+        self._events = []
+        if self._unsubscribe is not None:
+            self._unsubscribe, unsubscribe = None, self._unsubscribe
+            unsubscribe()
+
+
 class SensorEventReporter:
     """Send sensor events for one alarm and watch its status."""
 
@@ -207,8 +273,7 @@ class SensorEventReporter:
         token,
         renew_token,
         on_canceled,
-        started,
-        known,
+        recorder,
         sensors=(),
         follow_sensors=(),
         follow_minutes=DEFAULT_FOLLOW_MINUTES,
@@ -217,8 +282,9 @@ class SensorEventReporter:
     ):
         """Prepare reporting. Nothing is sent before async_run.
 
-        renew_token is None for a token that cannot be renewed. started and
-        known are the time and the last_values from before the alarm request.
+        renew_token is None for a token that cannot be renewed. recorder was
+        started before the alarm request; the reporter takes it over and closes
+        it when it is done.
         """
         self.hass = hass
         self._session = session
@@ -233,8 +299,10 @@ class SensorEventReporter:
         self._alarm_panel = alarm_panel
         self._by_person = by_person
         self._queue = asyncio.Queue()
-        self._alarm_time = started
-        self._known = dict(known)  # entity_id -> last value, True if tripped
+        self._recorder = recorder
+        self._alarm_time = recorder.started
+        self._known = dict(recorder.known)  # entity_id -> last value, True if tripped
+        self._deadline = None  # loop time at which following ends
         self._following = False
         self._changes = {}  # entity_id -> number of changes
         self._last_motion = {}  # entity_id -> loop time
@@ -336,8 +404,13 @@ class SensorEventReporter:
         """Call the Dispatch API. Returns (status, parsed body or None).
 
         A 401 renews the token and repeats the request once. If Noonlight
-        refuses the new token too, no request renews again.
+        refuses the new token too, no request renews again. While following,
+        nothing may run past the end of the following time.
         """
+        async with asyncio.timeout_at(self._deadline):
+            return await self._request_renewing(method, path, body)
+
+    async def _request_renewing(self, method, path, body):
         status, data = await self._request_once(method, path, body)
         if status == 401 and self._renew_token is not None:
             token = await self._renew_token()
@@ -388,6 +461,8 @@ class SensorEventReporter:
             delay = next(delays, None)
             if delay is None:
                 return error
+            if self._deadline is not None and self.hass.loop.time() + delay >= self._deadline:
+                return f"{error}; reporting time is up"
             await asyncio.sleep(delay)
 
     async def _send(self, events):
@@ -395,10 +470,18 @@ class SensorEventReporter:
         for start in range(0, len(events), MAX_EVENTS_PER_REQUEST):
             batch = events[start : start + MAX_EVENTS_PER_REQUEST]
             error = canceled = None
-            try:
-                error = await self._post_events(batch)
-            except AlarmCanceled as err:
-                error, canceled = str(err), err
+            if self._deadline is not None and self.hass.loop.time() >= self._deadline:
+                error = "reporting time is up"
+            else:
+                try:
+                    error = await self._post_events(batch)
+                except AlarmCanceled as err:
+                    error, canceled = str(err), err
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:
+                    _LOGGER.exception("Unexpected error sending sensor events")
+                    error = f"Unexpected error: {type(err).__name__}"
             result = {
                 "alarm_id": self._alarm_id,
                 "success": error is None,
@@ -424,11 +507,26 @@ class SensorEventReporter:
             if canceled is not None:
                 raise canceled
 
+    def _report_error(self, error):
+        """Fire a failed result that belongs to no batch, e.g. an unexpected error."""
+        try:
+            self.hass.bus.async_fire(
+                EVENT_NOONLIGHT_SENSOR_EVENTS,
+                {"alarm_id": self._alarm_id, "success": False, "events": [], "error": error},
+            )
+        except Exception:
+            _LOGGER.exception("Could not report a sensor events failure")
+
     async def _is_canceled(self):
         """Return True if canceled, False if not, None if the status is off limits."""
         try:
             status, data = await self._request("GET", "status")
         except (aiohttp.ClientError, TimeoutError):
+            return False
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.exception("Unexpected error checking the Noonlight alarm status")
             return False
         if status == 403 or (status == 401 and self._renew_token is None):
             _LOGGER.info("This Noonlight token may not read the alarm status (HTTP %s)", status)
@@ -443,43 +541,46 @@ class SensorEventReporter:
 
     async def async_run(self):
         """Send the first events, then follow the alarm until it is over."""
-        unsubscribe = None
         try:
+            # Following ends follow_minutes after reporting starts, whatever
+            # the requests, retries and batches in between take.
+            end = self.hass.loop.time() + self._follow_seconds
             self._following = (
                 bool(self._follow_sensors)
                 and self._follow_seconds > 0
                 and not self._panel_disarmed()
             )
-            if self._following:
-                panel = [self._alarm_panel] if self._alarm_panel else []
-                unsubscribe = async_track_state_change_event(
-                    self.hass, [*self._follow_sensors, *panel], self._state_changed
-                )
             trigger = self._trigger_events()
             if self._following:
+                # Changes since the snapshot, also those already undone, then
+                # every new one, through the same subscription.
+                self._recorder.async_hand_over(self._state_changed)
                 states = map(self.hass.states.get, self._follow_sensors)
                 news = [self._news(state) for state in states if state is not None]
             else:
+                self._recorder.async_close()
                 news = []
             # Separate requests: nothing may keep the trigger from arriving.
+            # The trigger has its own limit: its retries (see RETRY_DELAYS).
             await self._send(trigger)
+            self._deadline = end
             await self._send([item for item in news if item])
             await self._follow()
         except AlarmCanceled:
             self._on_canceled()
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as err:
             _LOGGER.exception("Reporting sensors for Noonlight alarm %s failed", self._alarm_id)
+            self._report_error(f"Unexpected error: {type(err).__name__}")
         finally:
             self._following = False
-            if unsubscribe is not None:
-                unsubscribe()
+            self._recorder.async_close()
 
     async def _follow(self):
         """Send queued changes and poll the status until the time is up."""
         loop = self.hass.loop
-        end = loop.time() + self._follow_seconds
+        end = self._deadline
         next_poll = loop.time() + STATUS_INTERVAL
         while (now := loop.time()) < end:
             if next_poll is not None and now >= next_poll:

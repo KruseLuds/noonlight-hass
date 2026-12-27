@@ -25,6 +25,7 @@ from custom_components.noonlight import sensor_events
 from test_cancel_alarm import PRODUCTION, SANDBOX, Harness as BaseHarness, run
 
 PLATFORM_V1 = "api.noonlight.com/platform/v1"  # accepts alarms, but no sensor events
+DISPATCH_PROXY = "dispatch.example.com/platform/v1"  # "dispatch" in it, still the Platform API
 
 EVENT_TYPES = {"alarm.device.value_changed", "alarm.device.activated_alarm", "alarm.person.activated_alarm"}
 ATTRIBUTES = {
@@ -71,6 +72,7 @@ class Harness(BaseHarness):
         self.posts = []          # accepted and refused event batches
         self.alarm_status = (200, {"status": "ACTIVE"})
         self.polls = 0
+        self.hang = 0            # seconds the events endpoint waits
         await super().__aenter__()
         self.hass.config_entries = ConfigEntries(self.hass, {})
         if hasattr(dr, "async_setup"):
@@ -90,13 +92,22 @@ class Harness(BaseHarness):
         self.hass.bus.async_listen("noonlight_sensor_events", record)
         return self
 
+    async def integration(self, enabled=True, **config):
+        """An integration instance with sensor events enabled in its options."""
+        n = await super().integration(**config)
+        n.async_set_options({"sensor_events": enabled})
+        return n
+
     def add_routes(self, app, env):
         if env == PRODUCTION:
             app.router.add_post(f"/{PLATFORM_V1}/alarms", self.fake.create)
+            app.router.add_post(f"/{DISPATCH_PROXY}/alarms", self.fake.create)
+            app.router.add_post(f"/{DISPATCH_PROXY}/alarms/{{alarm_id}}/events", self.on_events)
         app.router.add_post(f"/{env}/alarms/{{alarm_id}}/events", self.on_events)
         app.router.add_get(f"/{env}/alarms/{{alarm_id}}/status", self.on_status)
 
     async def on_events(self, request):
+        await asyncio.sleep(self.hang)
         body = await request.json()
         check_events(body)
         self.posts.append((request.path, request.headers["Authorization"], body))
@@ -696,3 +707,150 @@ async def test_without_sensors_nothing_changes(h, n):
     await h.alarm(n)
     await h.settle(0.3)
     assert not h.posts and not h.polls and not n._reporting
+
+
+# --- review round 1: opt-in, lifecycle, reliability -----------------------------
+
+@pytest.mark.parametrize("options", [None, {}, {"sensor_events": False}])
+def test_disabled_by_default_nothing_is_watched_sent_or_polled(tmp_path, options):
+    """Existing installations have no options: their alarms work as before."""
+    async def go():
+        async with Harness(tmp_path) as h:
+            n = await BaseHarness.integration(h) if options is None else await h.integration()
+            if options is not None:
+                n.async_set_options(options)
+            listeners = h.hass.bus.async_listeners().get("state_changed", 0)
+            h.set(DOOR, "on")
+            await h.alarm(n, sensors=[DOOR], follow_sensors=[MOTION], alarm_panel=PANEL)
+            assert h.hass.bus.async_listeners().get("state_changed", 0) == listeners
+            h.set(MOTION, "on")
+            await h.settle(0.5)
+            assert len(h.of("noonlight_alarm_created")) == 1
+            assert not h.posts and not h.polls and not n._reporting
+            result = h.of("noonlight_sensor_events")
+            assert len(result) == 1 and not result[0]["success"] and "disabled" in result[0]["error"]
+    run(go())
+
+
+@scenario
+async def test_turning_the_option_off_stops_reporting_at_once(h, n):
+    await h.alarm(n, follow_sensors=[DOOR])
+    await h.settle(0.3)
+    assert n._reporting and h.polls
+    n.async_set_options({"sensor_events": False})
+    await h.settle(0)
+    polls = h.polls
+    h.set(DOOR, "on")
+    await h.settle(0.5)
+    assert not n._reporting and h.polls == polls and not h.posts
+
+
+@scenario
+async def test_door_that_opens_and_closes_while_the_alarm_is_being_created(h, n):
+    h.fake.delay = 0.2              # the token broker takes its time
+    alarm = asyncio.create_task(h.alarm(n, sensors=[MOTION], follow_sensors=[DOOR]))
+    await h.settle(0.05)
+    h.set(DOOR, "on")
+    await h.settle(0.05)
+    h.set(DOOR, "off")              # back as it was before the alarm request
+    await alarm
+    await h.settle()
+    assert h.sent() == [("device.activated_alarm", "Office Motion", "detected"),
+                        ("device.value_changed", "Door", "open"),
+                        ("device.value_changed", "Door", "closed")]
+    assert h.sent_at(1) < h.sent_at(2)
+
+
+@scenario
+async def test_failed_alarm_leaves_no_listener(h, n):
+    listeners = h.hass.bus.async_listeners().get("state_changed", 0)
+    h.fake.valid_tokens.clear()
+    await n.create_alarm(alarm_types=["police"], api_endpoint_override=h.url(SANDBOX),
+                         follow_sensors=[DOOR])   # no sandbox token: refused before any request
+    assert not h.of("noonlight_alarm_created")
+    assert h.hass.bus.async_listeners().get("state_changed", 0) == listeners
+
+
+@scenario
+async def test_reporting_never_outlasts_follow_minutes(h, n):
+    """A server that hangs must not stretch the following time (here 0.5 s)."""
+    h.hang = 3
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    await h.alarm(n, follow_sensors=[DOOR], follow_minutes=0.5 / 60)
+    await h.settle(0.1)
+    h.set(DOOR, "on")
+    while n._reporting and loop.time() - start < 5:
+        await asyncio.sleep(0.05)
+    assert not n._reporting and loop.time() - start < 1.5
+    result = h.of("noonlight_sensor_events")
+    assert len(result) == 1 and not result[0]["success"] and "time is up" in result[0]["error"]
+
+
+@scenario
+async def test_unexpected_error_in_an_upload_is_reported(h, n):
+    async def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+    h.set(DOOR, "on")
+    original = sensor_events.SensorEventReporter._request
+    sensor_events.SensorEventReporter._request = broken
+    try:
+        await h.alarm(n, sensors=[DOOR])
+        await h.settle()
+    finally:
+        sensor_events.SensorEventReporter._request = original
+    result = h.of("noonlight_sensor_events")
+    assert len(result) == 1 and not result[0]["success"] and "RuntimeError" in result[0]["error"]
+    assert result[0]["events"] == [{"event_type": "alarm.device.activated_alarm",
+                                    "device_name": "Door", "value": "open"}]
+
+
+@scenario
+async def test_unexpected_error_outside_an_upload_is_reported(h, n):
+    def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+    original = sensor_events.SensorEventReporter._trigger_events
+    sensor_events.SensorEventReporter._trigger_events = broken
+    try:
+        await h.alarm(n, sensors=[DOOR])
+        await h.settle()
+    finally:
+        sensor_events.SensorEventReporter._trigger_events = original
+    result = h.of("noonlight_sensor_events")
+    assert len(result) == 1 and not result[0]["success"] and "RuntimeError" in result[0]["error"]
+    assert len(h.of("noonlight_alarm_created")) == 1
+
+
+@pytest.mark.parametrize("url, dispatch", [
+    ("https://api.noonlight.com/dispatch/v1", True),
+    ("https://api-sandbox.noonlight.com/dispatch/v1/", True),
+    ("https://api.noonlight.com/platform/v1", False),
+    ("https://dispatch.example.com/platform/v1", False),
+    ("https://api.noonlight.com/platform/v1?dispatch", False),
+    ("https://api.noonlight.com/dispatch/v1/extra", False),
+    ("api.noonlight.com/dispatch/v1", False),
+])
+def test_dispatch_endpoint_is_recognised_by_its_path(url, dispatch):
+    assert sensor_events.is_dispatch_endpoint(url) is dispatch
+
+
+@scenario
+async def test_platform_api_with_dispatch_in_its_name_gets_no_events(h, n):
+    await h.alarm(n, sensors=[DOOR], api_endpoint_override=h.url(DISPATCH_PROXY))
+    await h.settle()
+    assert len(h.of("noonlight_alarm_created")) == 1
+    result = h.of("noonlight_sensor_events")
+    assert not h.posts and len(result) == 1 and "Dispatch API" in result[0]["error"]
+
+
+@pytest.mark.parametrize("device_class", ["presence", "moving"])
+def test_presence_and_moving_are_not_sent_as_motion(tmp_path, device_class):
+    async def go():
+        async with Harness(tmp_path) as h:
+            n = await h.integration()
+            h.hass.states.async_set("binary_sensor.phone", "on", {"device_class": device_class})
+            await h.alarm(n, sensors=["binary_sensor.phone", DOOR])
+            await h.settle()
+            assert h.sent() == [("device.activated_alarm", "Door", "open")]
+            n.async_stop_reporting()
+    run(go())
