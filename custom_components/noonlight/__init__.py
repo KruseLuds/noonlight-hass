@@ -546,7 +546,11 @@ class NoonlightIntegration:
         """
         recorder = None
         if self.sensor_events_enabled and (sensors or follow_sensors):
-            recorder = SensorRecorder(self.hass, follow_sensors, alarm_panel)
+            try:
+                recorder = SensorRecorder(self.hass, sensors, follow_sensors, alarm_panel)
+            except Exception:
+                # Whatever is wrong with the sensors: the alarm comes first.
+                _LOGGER.exception("Could not record the sensors for a Noonlight alarm")
         try:
             return await self._async_create_alarm(
                 *args,
@@ -902,8 +906,12 @@ class NoonlightIntegration:
             if not self.sensor_events_enabled:
                 not_reported("Sensor events are disabled in the integration options")
                 return
+            if recorder is None:
+                not_reported("The sensors were not recorded when the alarm was requested")
+                return
             route = self._alarm_routes.get(alarm_id)
-            if route is None or recorder is None:
+            if route is None:
+                not_reported("The endpoint and token of the alarm could not be recorded")
                 return
 
             if not is_dispatch_endpoint(api_endpoint):

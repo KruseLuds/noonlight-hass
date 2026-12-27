@@ -378,7 +378,7 @@ class NoonlightConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     @staticmethod
     def async_get_options_flow(config_entry):
         """Return the options flow: settings that need no new credentials."""
-        return NoonlightOptionsFlow()
+        return NoonlightOptionsFlow(config_entry)
 
     def __init__(self):
         """Initialize config flow state."""
@@ -763,6 +763,10 @@ class NoonlightOptionsFlow(config_entries.OptionsFlow):
     reload.
     """
 
+    def __init__(self, config_entry):
+        """Keep the entry. Older Home Assistant versions do not provide it."""
+        self._noonlight_entry = config_entry
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -770,7 +774,7 @@ class NoonlightOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             return self.async_create_entry(
                 data={
-                    **self.config_entry.options,
+                    **self._noonlight_entry.options,
                     CONF_SENSOR_EVENTS: bool(user_input.get(CONF_SENSOR_EVENTS, False)),
                 }
             )
@@ -780,7 +784,7 @@ class NoonlightOptionsFlow(config_entries.OptionsFlow):
                 {
                     vol.Required(
                         CONF_SENSOR_EVENTS,
-                        default=bool(self.config_entry.options.get(CONF_SENSOR_EVENTS, False)),
+                        default=bool(self._noonlight_entry.options.get(CONF_SENSOR_EVENTS, False)),
                     ): selector.BooleanSelector(),
                 }
             ),

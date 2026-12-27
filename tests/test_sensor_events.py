@@ -64,6 +64,7 @@ def fast(monkeypatch):
     monkeypatch.setattr(sensor_events, "BATCH_DELAY", 0.05)
     monkeypatch.setattr(sensor_events, "STATUS_INTERVAL", 0.2)
     monkeypatch.setattr(sensor_events, "RETRY_DELAYS", (0.01, 0.01, 0.01))
+    monkeypatch.setattr(sensor_events, "LAST_SEND", 0.3, raising=False)
 
 
 class Harness(BaseHarness):
@@ -853,4 +854,134 @@ def test_presence_and_moving_are_not_sent_as_motion(tmp_path, device_class):
             await h.settle()
             assert h.sent() == [("device.activated_alarm", "Door", "open")]
             n.async_stop_reporting()
+    run(go())
+
+
+# --- nothing seen in time is lost -------------------------------------------------
+
+@scenario
+async def test_change_in_the_last_moment_is_still_sent(h, n):
+    sensor_events.BATCH_DELAY = 0.3                 # longer than the time left (see fast)
+    await h.alarm(n, follow_sensors=[DOOR], follow_minutes=0.4 / 60)
+    await h.settle(0.25)
+    h.set(DOOR, "on")
+    await h.settle(0.5)
+    assert h.sent() == [("device.value_changed", "Door", "open")] and not n._reporting
+    assert [r["success"] for r in h.of("noonlight_sensor_events")] == [True]
+
+
+@scenario
+async def test_changes_are_not_lost_when_the_trigger_takes_all_the_time(h, n):
+    h.hang = 0.3
+    h.set(MOTION, "on")
+    await h.alarm(n, sensors=[MOTION], follow_sensors=[DOOR, SMOKE], follow_minutes=0.2 / 60)
+    await h.settle(0.1)
+    h.set(DOOR, "on")                               # in time
+    await h.settle(0.15)
+    h.hang = 0
+    await h.settle(0.5)
+    assert h.sent() == [("device.activated_alarm", "Office Motion", "detected"),
+                        ("device.value_changed", "Door", "open")]
+    assert not n._reporting
+
+
+@scenario
+async def test_changes_that_cannot_be_sent_in_time_are_reported(h, n):
+    h.hang = 3
+    await h.alarm(n, follow_sensors=[DOOR, SMOKE], follow_minutes=0.4 / 60)
+    await h.settle(0.1)
+    h.set(DOOR, "on")
+    await h.settle(0.15)                            # the door's request hangs
+    h.set(SMOKE, "on")
+    await h.settle(0.8)
+    results = h.of("noonlight_sensor_events")
+    assert not n._reporting and not any(r["success"] for r in results)
+    assert [e["device_name"] for r in results for e in r["events"]] == ["Door", "Smoke"]
+
+
+@scenario
+async def test_trigger_keeps_its_time_when_it_changes_during_creation(h, n):
+    h.set(DOOR, "on")
+    opened = h.hass.states.get(DOOR).last_changed
+    await h.settle(0.05)
+    h.fake.delay = 0.2
+    alarm = asyncio.create_task(h.alarm(n, sensors=[DOOR], follow_sensors=[DOOR]))
+    for state in ("off", "on"):
+        await h.settle(0.05)
+        h.set(DOOR, state)
+    await alarm
+    await h.settle()
+    assert [value for _, _, value in h.sent()] == ["open", "closed", "open"]
+    assert abs(h.sent_at(0) - opened) < timedelta(milliseconds=1)
+    assert h.sent_at(0) < h.sent_at(1) < h.sent_at(2)
+
+
+@scenario
+async def test_motion_that_clears_while_the_alarm_is_being_created(h, n):
+    h.set(KITCHEN, "on")
+    seen = h.hass.states.get(KITCHEN).last_changed
+    h.fake.delay = 0.2
+    alarm = asyncio.create_task(h.alarm(n, follow_sensors=[KITCHEN]))
+    await h.settle(0.05)
+    h.set(KITCHEN, "off")
+    await alarm
+    await h.settle()
+    assert h.sent() == [("device.value_changed", "Kitchen Motion", "detected")]
+    assert abs(h.sent_at(0) - seen) < timedelta(milliseconds=1)
+
+
+@scenario
+async def test_only_changes_before_a_disarm_during_creation_are_sent(h, n):
+    h.set(PANEL, "triggered")
+    h.fake.delay = 0.2
+    alarm = asyncio.create_task(h.alarm(n, follow_sensors=[DOOR, SMOKE], alarm_panel=PANEL))
+    await h.settle(0.05)
+    h.set(DOOR, "on")
+    h.set(PANEL, "disarmed")
+    h.set(DOOR, "off")                              # the owner is there
+    h.set(SMOKE, "on")
+    await alarm
+    await h.settle()
+    assert h.sent() == [("device.value_changed", "Door", "open")]
+
+
+# --- every reason not to report is reported ---------------------------------------
+
+@scenario
+async def test_option_switched_on_while_the_alarm_is_being_created(h, n):
+    n.async_set_options({"sensor_events": False})
+    h.fake.delay = 0.2
+    alarm = asyncio.create_task(h.alarm(n, sensors=[DOOR]))
+    await h.settle(0.05)
+    n.async_set_options({"sensor_events": True})
+    await alarm
+    await h.settle()
+    result = h.of("noonlight_sensor_events")
+    assert not h.posts and len(result) == 1 and "not recorded" in result[0]["error"]
+
+
+@scenario
+async def test_alarm_without_a_recorded_route(h, n):
+    async def not_recorded(*args, **kwargs):
+        return False
+    n._async_remember_alarm_route = not_recorded
+    await h.alarm(n, sensors=[DOOR])
+    await h.settle()
+    result = h.of("noonlight_sensor_events")
+    assert not h.posts and len(result) == 1 and "could not be recorded" in result[0]["error"]
+    assert len(h.of("noonlight_alarm_created")) == 1
+
+
+def test_broken_recorder_never_stops_the_alarm(tmp_path, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+    monkeypatch.setattr("custom_components.noonlight.SensorRecorder", broken)
+
+    async def go():
+        async with Harness(tmp_path) as h:
+            n = await h.integration()
+            await h.alarm(n, sensors=[DOOR])
+            await h.settle()
+            assert len(h.of("noonlight_alarm_created")) == 1
+            assert [r["success"] for r in h.of("noonlight_sensor_events")] == [False]
     run(go())

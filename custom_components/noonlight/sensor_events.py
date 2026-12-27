@@ -78,6 +78,7 @@ BATCH_DELAY = 2
 MOTION_REPEAT_INTERVAL = 60
 STATUS_INTERVAL = 60
 REQUEST_TIMEOUT = 15
+LAST_SEND = 10  # For what was seen before the following time was up.
 RETRY_DELAYS = (2, 5, 15)
 
 
@@ -210,7 +211,7 @@ def last_values(hass, entity_ids):
 
 
 class SensorRecorder:
-    """Record the followed sensors from before the alarm request on.
+    """Record the sensors from before the alarm request on.
 
     Creating the alarm takes a few seconds. A door that opens and closes again
     in that time looks unchanged afterwards, so every change is kept and handed
@@ -218,10 +219,19 @@ class SensorRecorder:
     moment in which a change could be lost.
     """
 
-    def __init__(self, hass, follow_sensors, alarm_panel=None):
-        """Take the snapshot and start recording. Never raises."""
+    def __init__(self, hass, sensors=None, follow_sensors=None, alarm_panel=None):
+        """Take the snapshot and start recording."""
         self.started = dt_util.utcnow()
         self.known = last_values(hass, follow_sensors)
+        # entity_id -> state before the alarm request, None if there was none.
+        self.states = {
+            entity_id: hass.states.get(entity_id)
+            for entity_id in (
+                *parse_entity_ids(sensors),
+                *parse_entity_ids(follow_sensors),
+                *parse_entity_ids(alarm_panel)[:1],
+            )
+        }
         self._events = []
         self._sink = None
         self._unsubscribe = None
@@ -302,7 +312,7 @@ class SensorEventReporter:
         self._recorder = recorder
         self._alarm_time = recorder.started
         self._known = dict(recorder.known)  # entity_id -> last value, True if tripped
-        self._deadline = None  # loop time at which following ends
+        self._deadline = None  # loop time after which nothing is sent anymore
         self._following = False
         self._changes = {}  # entity_id -> number of changes
         self._last_motion = {}  # entity_id -> loop time
@@ -312,8 +322,9 @@ class SensorEventReporter:
     def _trigger_events(self):
         """Return the events for the sensors that started the alarm.
 
-        A sensor may be back to normal by now, for example a door that closed
-        during the entry delay. It did trip, but its state no longer says when.
+        A sensor may have been back to normal when the alarm was requested, for
+        example a door that closed during the entry delay. It did trip, but its
+        state no longer says when. What it did after the request is a change.
         """
         event_type = EVENT_TYPE_PERSON if self._by_person else EVENT_TYPE_SENSOR
         events = []
@@ -321,13 +332,14 @@ class SensorEventReporter:
             state = self.hass.states.get(entity_id)
             event = None
             if state is not None:
-                known = _is_tripped(state) and not self._by_person
+                before = self._recorder.states.get(entity_id)
+                known = before is not None and _is_tripped(before) and not self._by_person
                 event = build_event(
                     self.hass,
                     state,
                     event_type,
                     tripped=True,
-                    when=state.last_changed if known else self._alarm_time,
+                    when=before.last_changed if known else self._alarm_time,
                 )
             if event:
                 events.append(event)
@@ -379,24 +391,59 @@ class SensorEventReporter:
             when = dt_util.utcnow()
         return build_event(self.hass, state, EVENT_TYPE_CHANGE, tripped=tripped, when=when)
 
-    def _panel_disarmed(self):
-        """Return True if the linked alarm panel is disarmed."""
-        panel = self.hass.states.get(self._alarm_panel) if self._alarm_panel else None
-        return panel is not None and panel.state == "disarmed"
-
     @callback
     def _state_changed(self, event):
         """Queue a change of a followed sensor, or stop once the panel is disarmed."""
         if not self._following:
             return
+        new = event.data["new_state"]
         if event.data["entity_id"] == self._alarm_panel:
             # From here on the sensors see the people who disarmed the alarm.
-            if self._panel_disarmed():
+            if new is not None and new.state == "disarmed":
                 self._following = False
             return
-        new = event.data["new_state"]
-        if new is not None and (item := self._news(new)):
+        self._queue_news(new)
+
+    @callback
+    def _queue_news(self, state):
+        """Queue the event for a state of a followed sensor if it is news."""
+        if state is not None and (item := self._news(state)):
             self._queue.put_nowait(item)
+
+    def _take_queue(self):
+        """Return everything that is waiting to be sent."""
+        items = []
+        while not self._queue.empty():
+            items.append(self._queue.get_nowait())
+        return items
+
+    @callback
+    def _start_following(self):
+        """Queue what the followed sensors saw since the alarm was requested."""
+        before = self._recorder.states
+        panel = before.get(self._alarm_panel)
+        self._following = (
+            bool(self._follow_sensors)
+            and self._follow_seconds > 0
+            and not (panel is not None and panel.state == "disarmed")
+        )
+        if not self._following:
+            self._recorder.async_close()
+            return
+        # Motion that was detected at the time counts, even if it is over by
+        # now. For other sensors the state at the time is no news (last_values).
+        for entity_id in self._follow_sensors:
+            state = before.get(entity_id)
+            values = _attribute_values(state) if state is not None else None
+            if values is not None and values[0] == "motion":
+                self._queue_news(state)
+        # Then every change since, also one that was undone, and from here on
+        # every new one. The panel may have been disarmed in between.
+        self._recorder.async_hand_over(self._state_changed)
+        if self._following:
+            # A door that started the alarm and was closed by then.
+            for entity_id in self._follow_sensors:
+                self._queue_news(self.hass.states.get(entity_id))
 
     # ----- talking to Noonlight -----------------------------------------
 
@@ -404,8 +451,8 @@ class SensorEventReporter:
         """Call the Dispatch API. Returns (status, parsed body or None).
 
         A 401 renews the token and repeats the request once. If Noonlight
-        refuses the new token too, no request renews again. While following,
-        nothing may run past the end of the following time.
+        refuses the new token too, no request renews again. Nothing runs past
+        the deadline, once there is one.
         """
         async with asyncio.timeout_at(self._deadline):
             return await self._request_renewing(method, path, body)
@@ -542,30 +589,19 @@ class SensorEventReporter:
     async def async_run(self):
         """Send the first events, then follow the alarm until it is over."""
         try:
-            # Following ends follow_minutes after reporting starts, whatever
-            # the requests, retries and batches in between take.
-            end = self.hass.loop.time() + self._follow_seconds
-            self._following = (
-                bool(self._follow_sensors)
-                and self._follow_seconds > 0
-                and not self._panel_disarmed()
-            )
+            loop = self.hass.loop
+            end = loop.time() + self._follow_seconds
             trigger = self._trigger_events()
-            if self._following:
-                # Changes since the snapshot, also those already undone, then
-                # every new one, through the same subscription.
-                self._recorder.async_hand_over(self._state_changed)
-                states = map(self.hass.states.get, self._follow_sensors)
-                news = [self._news(state) for state in states if state is not None]
-            else:
-                self._recorder.async_close()
-                news = []
-            # Separate requests: nothing may keep the trigger from arriving.
-            # The trigger has its own limit: its retries (see RETRY_DELAYS).
+            self._start_following()
+            # A separate request: nothing may keep the trigger from arriving.
+            # Its only limit is its number of retries (see RETRY_DELAYS).
             await self._send(trigger)
-            self._deadline = end
-            await self._send([item for item in news if item])
-            await self._follow()
+            # Everything else ends with the following time, whatever requests,
+            # retries and batches take. Only what was seen until then may still
+            # be on its way for a moment.
+            self._deadline = max(end, loop.time()) + LAST_SEND
+            await self._send(self._take_queue())
+            await self._follow(end)
         except AlarmCanceled:
             self._on_canceled()
         except asyncio.CancelledError:
@@ -577,10 +613,9 @@ class SensorEventReporter:
             self._following = False
             self._recorder.async_close()
 
-    async def _follow(self):
+    async def _follow(self, end):
         """Send queued changes and poll the status until the time is up."""
         loop = self.hass.loop
-        end = self._deadline
         next_poll = loop.time() + STATUS_INTERVAL
         while (now := loop.time()) < end:
             if next_poll is not None and now >= next_poll:
@@ -596,7 +631,8 @@ class SensorEventReporter:
                     batch = [await self._queue.get()]
             except TimeoutError:
                 continue
-            await asyncio.sleep(BATCH_DELAY)
-            while not self._queue.empty():
-                batch.append(self._queue.get_nowait())
-            await self._send(batch)
+            await asyncio.sleep(max(0, min(BATCH_DELAY, end - loop.time())))
+            await self._send(batch + self._take_queue())
+        # Nothing seen in time is dropped: it is sent now or reported as failed.
+        self._following = False
+        await self._send(self._take_queue())
