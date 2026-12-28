@@ -358,9 +358,13 @@ class NoonlightException(HomeAssistantError):
 class NoonlightIntegration:
     """Runtime helper for communicating with Noonlight.
 
-    The object owns the aiohttp session, Noonlight client, token state, and
-    current alarm object. It also centralizes the custom endpoint override and
-    Home Assistant event behavior used by this fork.
+    The object owns the aiohttp session, token state, and last alarm object. It
+    also centralizes the custom endpoint override and Home Assistant event
+    behavior used by this fork.
+
+    Alarms can be created and cancelled at the same time. So each call uses its
+    own Noonlight client, with its own endpoint and token, and never reads them
+    or its alarm back from this object after waiting for something.
     """
 
     def __init__(self, hass, conf, options=None, entry_id=None):
@@ -378,8 +382,8 @@ class NoonlightIntegration:
         # normalized by _set_token_response so the expires value is a datetime.
         self._access_token_response = {}
 
-        # Last alarm object returned by the Noonlight client. This is used for
-        # status checks and for adding a secondary person on dispatch alarms.
+        # Last alarm object returned by a Noonlight client, only shown by the
+        # information entity. Another alarm may replace it at any time.
         self._alarm = None
 
         # alarm_id -> where and how that alarm was created (endpoint, token
@@ -405,10 +409,6 @@ class NoonlightIntegration:
         # token checking. Dispatch calls force renewal before creating an alarm.
         self._time_to_renew = timedelta(hours=2)
         self._websession = async_get_clientsession(self.hass)
-        self.client = nl.NoonlightClient(
-            token=self.access_token, session=self._websession
-        )
-        self.client.set_base_url(self.config[CONF_API_ENDPOINT])
 
         # Store address components once for payload construction. The dispatch
         # endpoint uses the address-based payload, while the older/default flow
@@ -555,7 +555,7 @@ class NoonlightIntegration:
         )
 
     def _set_token_response(self, token_response):
-        """Normalize, store, and apply a token endpoint response."""
+        """Normalize and store a token endpoint response."""
         expires = dt_util.parse_datetime(token_response["expires"])
         if expires is not None:
             token_response["expires"] = expires
@@ -563,13 +563,7 @@ class NoonlightIntegration:
             # Failing closed is safer than pretending an invalid expiry is valid.
             token_response["expires"] = dt_util.utc_from_timestamp(0)
 
-        self.client.set_token(token=token_response.get("token"))
         self._access_token_response = token_response
-
-    async def update_alarm_status(self):
-        """Return the status of the last alarm object, if one exists."""
-        if self._alarm is not None:
-            return await self._alarm.get_status()
 
     def _fire_noonlight_event(self, event_type, event_data):
         """Fire a Home Assistant event for Noonlight dispatch observability.
@@ -733,13 +727,11 @@ class NoonlightIntegration:
                 api_endpoint,
             )
 
-        self.client.set_base_url(api_endpoint)
-
         if clean_server_token_override:
             # Sandbox dispatch can use a provided server token directly. This is
             # intentionally separate from production token renewal.
             _LOGGER.warning("Using overridden Noonlight server token")
-            self.client.set_token(token=clean_server_token_override)
+            token, token_expires = clean_server_token_override, None
         else:
             # Production and non-server-token flows must renew through the
             # configured or overridden token endpoint before dispatch.
@@ -755,6 +747,9 @@ class NoonlightIntegration:
                     {**event_base, "error": msg},
                 )
                 return False
+            # Read right after the renewal, without waiting for anything in
+            # between: the next renewal, for another alarm, replaces it.
+            token, token_expires = self.access_token, self.access_token_expiry
 
             # It may have been disabled while the token endpoint took its time.
             if refused_as_disabled():
@@ -764,7 +759,10 @@ class NoonlightIntegration:
             # Optional developer token compatibility. This preserves the existing
             # behavior while allowing sandbox server-token dispatch to bypass it.
             if self.config.get(CONF_DEV_TOKEN) and not clean_server_token_override:
-                self.client.set_token(token=self.config.get(CONF_DEV_TOKEN))
+                token, token_expires = self.config.get(CONF_DEV_TOKEN), None
+
+            client = nl.NoonlightClient(token=token, session=self._websession)
+            client.set_base_url(api_endpoint)
 
             if "dispatch" in api_endpoint:
                 # Dispatch endpoint payload. This includes address, contact,
@@ -809,7 +807,7 @@ class NoonlightIntegration:
                     sorted(alarm_body),
                 )
 
-                self._alarm = await self.client.create_alarm(body=alarm_body)
+                alarm = await client.create_alarm(body=alarm_body)
 
             else:
                 # Original/non-dispatch style payload. If an address is
@@ -845,7 +843,7 @@ class NoonlightIntegration:
                     sorted(alarm_body),
                 )
 
-                self._alarm = await self.client.create_alarm(body=alarm_body)
+                alarm = await client.create_alarm(body=alarm_body)
 
         except Exception as err:
             msg = f"Failed to send alarm to Noonlight: {type(err).__name__}: {err}"
@@ -856,16 +854,19 @@ class NoonlightIntegration:
             )
             return False
 
-        if self._alarm and self._alarm.status == CONST_ALARM_STATUS_ACTIVE:
+        self._alarm = alarm
+        if alarm and alarm.status == CONST_ALARM_STATUS_ACTIVE:
             event_data = {
                 **event_base,
-                "alarm_id": getattr(self._alarm, "id", None),
-                "status": getattr(self._alarm, "status", None),
+                "alarm_id": alarm.id,
+                "status": alarm.status,
             }
             # Restart-safe cancel needs the route on disk. Creating the alarm
             # never depends on that; the event says whether it is available.
             event_data["restart_safe_cancel"] = await self._async_remember_alarm_route(
-                self._alarm.id,
+                alarm.id,
+                token=token,
+                token_expires=token_expires,
                 api_endpoint=api_endpoint,
                 token_endpoint=token_endpoint,
                 environment=event_base["environment"],
@@ -885,8 +886,8 @@ class NoonlightIntegration:
             ):
                 try:
                     async with asyncio.timeout(20):
-                        await self.client._post(
-                            f"{self.client.alarms_url}/{self._alarm.id}/people",
+                        await client._post(
+                            f"{client.alarms_url}/{alarm.id}/people",
                             data=[
                                 {
                                     "name": self.config.get(CONF_NAME2),
@@ -901,7 +902,7 @@ class NoonlightIntegration:
                     _LOGGER.exception(
                         "Noonlight alarm %s is ACTIVE, but adding the optional "
                         "secondary contact failed; the primary dispatch remains active",
-                        self._alarm.id,
+                        alarm.id,
                     )
 
             async_dispatcher_send(self.hass, EVENT_NOONLIGHT_ALARM_CREATED)
@@ -921,8 +922,8 @@ class NoonlightIntegration:
 
             _LOGGER.info(
                 "Noonlight alarm initiated. id: %s status: %s environment: %s",
-                self._alarm.id,
-                self._alarm.status,
+                alarm.id,
+                alarm.status,
                 event_base["environment"],
             )
 
@@ -1138,7 +1139,15 @@ class NoonlightIntegration:
         return True
 
     async def _async_remember_alarm_route(
-        self, alarm_id, *, api_endpoint, token_endpoint, environment, token_source
+        self,
+        alarm_id,
+        *,
+        token,
+        token_expires,
+        api_endpoint,
+        token_endpoint,
+        environment,
+        token_source,
     ):
         """Record where and how an alarm was created, for a later cancel.
 
@@ -1155,10 +1164,7 @@ class NoonlightIntegration:
                 "token_source": token_source,
                 "created_at": dt_util.utcnow().isoformat(),
             }
-            self._alarm_tokens[alarm_id] = (
-                self.client._token,
-                self.access_token_expiry if token_source == "broker" else None,
-            )
+            self._alarm_tokens[alarm_id] = (token, token_expires)
             self._prune_alarm_routes()
             return await self._async_save_alarm_routes()
         except Exception:
