@@ -125,6 +125,13 @@ CANCEL_TOKEN_MIN_REMAINING = timedelta(minutes=5)
 # request itself), so a hung connection reports failure instead of stalling.
 CANCEL_REQUEST_TIMEOUT = timedelta(seconds=20)
 
+# Upper bound for one try of a token request, and the number of tries. Without
+# it, a token endpoint that never answers holds back an alarm, and the event that
+# reports its failure, for the five minutes the shared session allows. The second
+# try is for a slow endpoint or a lost connection: an alarm depends on it.
+TOKEN_REQUEST_TIMEOUT = timedelta(seconds=20)
+TOKEN_REQUEST_TRIES = 2
+
 
 # YAML configuration schema retained for import/backward compatibility. Newer
 # Home Assistant integrations prefer config entries, so async_setup imports YAML
@@ -219,7 +226,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Never log entry.data: it has the secret, the PIN and contact details.
     _LOGGER.debug("[init async_setup_entry] entry_id: %s", entry.entry_id)
-    noonlight_integration = NoonlightIntegration(hass, entry.data, entry.options)
+    noonlight_integration = NoonlightIntegration(hass, entry.data, entry.options, entry_id=entry.entry_id)
     await noonlight_integration.async_load_alarm_routes()
 
     async def options_updated(hass, entry):
@@ -356,10 +363,11 @@ class NoonlightIntegration:
     Home Assistant event behavior used by this fork.
     """
 
-    def __init__(self, hass, conf, options=None):
+    def __init__(self, hass, conf, options=None, entry_id=None):
         """Initialize the Noonlight runtime wrapper."""
         self.hass = hass
         self.config = conf
+        self._entry_id = entry_id
 
         # Sensor events are opt-in (integration options, off by default). While
         # off, the sensor fields of create_alarm are ignored: nothing is
@@ -417,6 +425,19 @@ class NoonlightIntegration:
         self.sensor_events_enabled = bool((options or {}).get(CONF_SENSOR_EVENTS, False))
         if not self.sensor_events_enabled:
             self.async_stop_reporting()
+
+    @property
+    def enabled(self):
+        """Return False once the config entry is disabled or removed.
+
+        The actions stay registered until Home Assistant restarts and keep
+        using this object. That is wanted while the entry is only reloading: an
+        alarm requested in that moment must not get lost.
+        """
+        if self._entry_id is None:
+            return True
+        entry = self.hass.config_entries.async_get_entry(self._entry_id)
+        return entry is not None and entry.disabled_by is None
 
     @property
     def latitude(self):
@@ -503,9 +524,17 @@ class NoonlightIntegration:
         }
         headers = {"Content-Type": "application/json"}
 
-        async with self._websession.post(endpoint, json=data, headers=headers) as resp:
-            token_response = await resp.json()
-            status = resp.status
+        for tries_left in reversed(range(TOKEN_REQUEST_TRIES)):
+            try:
+                async with asyncio.timeout(TOKEN_REQUEST_TIMEOUT.total_seconds()):
+                    async with self._websession.post(endpoint, json=data, headers=headers) as resp:
+                        token_response = await resp.json()
+                        status = resp.status
+                break
+            except TimeoutError:
+                if not tries_left:
+                    raise
+                _LOGGER.warning("The Noonlight token endpoint did not answer; trying again")
 
         if (
             isinstance(token_response, dict)
@@ -609,6 +638,7 @@ class NoonlightIntegration:
         - Production dispatch rejects sandbox server token overrides.
         - Token renewal failure fires a Home Assistant failure event and stops
           the dispatch attempt.
+        - Nothing is dispatched once the integration is disabled or removed.
         - Any API exception fires a Home Assistant failure event.
 
         Sensor events (only when enabled in the options, dispatch endpoints
@@ -648,6 +678,21 @@ class NoonlightIntegration:
         }
 
         self._fire_noonlight_event(EVENT_NOONLIGHT_ALARM_ATTEMPTED, event_base)
+
+        def refused_as_disabled():
+            """Report a failure and return True if nothing may be dispatched."""
+            if self.enabled:
+                return False
+            msg = "The Noonlight integration is disabled or removed. Alarm was not dispatched."
+            _LOGGER.error(msg)
+            self._fire_noonlight_event(
+                EVENT_NOONLIGHT_ALARM_FAILED,
+                {**event_base, "error": msg},
+            )
+            return True
+
+        if refused_as_disabled():
+            return False
 
         if not services:
             msg = "No valid Noonlight service type was supplied."
@@ -709,6 +754,10 @@ class NoonlightIntegration:
                     EVENT_NOONLIGHT_ALARM_FAILED,
                     {**event_base, "error": msg},
                 )
+                return False
+
+            # It may have been disabled while the token endpoint took its time.
+            if refused_as_disabled():
                 return False
 
         try:
