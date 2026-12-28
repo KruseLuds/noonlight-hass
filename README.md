@@ -97,6 +97,29 @@ Examples:
 
 The goal is to provide monitoring operators and first responders with clearer situational awareness at the same time the alarm is created.
 
+## v1.2.0 Additions
+
+* Optional sensor event reporting through the Noonlight Dispatch API.
+* Sensor reporting is disabled by default for both new and existing installations.
+* Sensor reporting can be enabled or disabled through the integration's configuration options without restarting Home Assistant.
+* Improved protection of credentials, cancellation PINs, and personal contact information in logs.
+* Prevented new dispatches after the integration is disabled or removed.
+* Added bounded token request timeouts and retry handling.
+* Isolated simultaneous alarms to prevent production and sandbox routing, token, and secondary contact conflicts.
+* Expanded automated regression testing.
+
+### Upgrading from v1.1.0
+
+No reconfiguration, new credentials, or changes to existing
+automations are required for normal operation.
+
+Sensor reporting is entirely optional and must be explicitly enabled.
+Live API validation of the new sensor reporting functionality remains
+outstanding.
+
+Special thanks to [raixer](https://github.com/raixer) for these
+contributions and extensive automated testing.
+
 ## v1.1.0 Additions
 
 * Added `noonlight.cancel_alarm` with required alarm IDs, PIN checks, and explicit success/failure events.
