@@ -14,6 +14,10 @@
 * Without the new fields, `noonlight.create_alarm` behaves as before.
 * Events are sent in the background after the alarm exists. A failure never affects the alarm or its text.
 
+### Security
+
+* The configuration and the answers of the token endpoint are no longer written to the Home Assistant log. Before, the Noonlight secret, the cancellation PIN, contact names and phone numbers, and the address were logged on every unload or reload at level `info`, and on every start at level `debug`. An unexpected answer of the token endpoint was logged in full as an error, including a token if it had one. If you have shared a log with `info` or `debug` enabled for this integration, change the PIN and the secret.
+
 ## v1.1.0
 
 ### Added
