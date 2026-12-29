@@ -380,7 +380,7 @@ Creates an alarm request using the configured Noonlight dispatch endpoint or the
 
 **When the integration is disabled or removed,** no alarm is dispatched. Until Home Assistant restarts, the action still exists and fires `noonlight_alarm_failed` instead. After a restart, Home Assistant reports it as an unknown action. If you still have `noonlight:` in `configuration.yaml`, delete that too before you remove the integration: a restart imports it again. Disabling the integration does not cancel alarms that are already active, and their webhook events no longer arrive. Until the restart, `noonlight.cancel_alarm` can still cancel them.
 
-**Token requests** that get no answer within 20 seconds are repeated once. If that fails too, `noonlight_alarm_failed` fires after about 40 seconds, so that an automation can notify somebody or try another way.
+**Token requests** get a second try when the first one loses its connection, gets a temporary error (HTTP 429 or 5xx) or has no answer after 20 seconds. A slow first request goes on meanwhile, and the first good answer counts. If neither brings a token, `noonlight_alarm_failed` fires after about 40 seconds at the latest, so that an automation can notify somebody or try another way. `noonlight.cancel_alarm` and the sensor events request their tokens the same way.
 
 ### Sensor Events
 
@@ -452,7 +452,7 @@ data:
   alarm_id: "{{ trigger.event.data.alarm_id }}"
 ```
 
-**Events.** `noonlight_alarm_canceled` fires only when Noonlight confirms the cancellation (a 2xx response with `status: CANCELED`). Anything else, including token problems and a token renewal or cancel request that takes longer than 20 seconds, fires `noonlight_alarm_failed` with `action: cancel` and the error. A failed cancel means the alarm may still be active: answer Noonlight's call or text and give your PIN.
+**Events.** `noonlight_alarm_canceled` fires only when Noonlight confirms the cancellation (a 2xx response with `status: CANCELED`). Anything else, including token problems, a token renewal that takes longer than about 40 seconds, and a cancel request that takes longer than 20 seconds, fires `noonlight_alarm_failed` with `action: cancel` and the error. A failed cancel means the alarm may still be active: answer Noonlight's call or text and give your PIN.
 
 Disarming an alarm panel (Alarmo, manual, etc.) does **not** cancel a Noonlight dispatch. They are separate operations; only this action, confirmed by `noonlight_alarm_canceled`, cancels with Noonlight.
 

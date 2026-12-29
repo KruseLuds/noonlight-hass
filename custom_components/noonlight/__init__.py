@@ -27,7 +27,7 @@ import asyncio
 import logging
 from datetime import timedelta
 
-from aiohttp import web
+from aiohttp import ClientConnectionError, ClientPayloadError, web
 
 import homeassistant.helpers.config_validation as cv
 import homeassistant.util.dt as dt_util
@@ -121,16 +121,19 @@ ISSUE_ROUTES_NOT_SAVED = "alarm_routes_not_saved"
 # A stored broker token with less than this left is renewed before a cancel.
 CANCEL_TOKEN_MIN_REMAINING = timedelta(minutes=5)
 
-# Upper bound for each network step of a cancel (token renewal, the cancel
-# request itself), so a hung connection reports failure instead of stalling.
+# Upper bound for one cancel request, so a hung connection reports failure
+# instead of stalling. A token renewal before it has its own limits, see below.
 CANCEL_REQUEST_TIMEOUT = timedelta(seconds=20)
 
-# Upper bound for one try of a token request, and the number of tries. Without
-# it, a token endpoint that never answers holds back an alarm, and the event that
-# reports its failure, for the five minutes the shared session allows. The second
-# try is for a slow endpoint or a lost connection: an alarm depends on it.
+# How long to wait for the answer to a token request before the next try starts,
+# and the number of tries. Together they limit how long all tries may take.
+# Without a limit, a token endpoint that never answers holds back an alarm, and
+# the event that reports its failure, for the five minutes the shared session
+# allows. After a lost connection or a temporary error the next try starts after
+# a short pause instead, because the cause may last for a moment.
 TOKEN_REQUEST_TIMEOUT = timedelta(seconds=20)
 TOKEN_REQUEST_TRIES = 2
+TOKEN_RETRY_PAUSE = timedelta(seconds=2)
 
 
 # YAML configuration schema retained for import/backward compatibility. Newer
@@ -355,6 +358,10 @@ class NoonlightException(HomeAssistantError):
     pass
 
 
+class TokenEndpointBusy(NoonlightException):
+    """The token endpoint, or a proxy before it, has a temporary problem."""
+
+
 class NoonlightIntegration:
     """Runtime helper for communicating with Noonlight.
 
@@ -517,28 +524,72 @@ class NoonlightIntegration:
         return True
 
     async def _async_request_token(self, endpoint):
-        """Return the response of a token endpoint. Changes nothing here."""
+        """Return the response of a token endpoint. Changes nothing here.
+
+        Every token request goes through here, for creating and cancelling
+        alarms and for sensor events, so that all have the same limit and the
+        same second try. A slow try goes on when the next one starts, and the
+        first good answer counts: an endpoint that always needs longer than
+        TOKEN_REQUEST_TIMEOUT must not fail every alarm.
+        """
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        pending = set()
+        try:
+            for number in range(1, TOKEN_REQUEST_TRIES + 1):
+                error = None
+                pending.add(asyncio.create_task(self._async_request_token_once(endpoint)))
+                # Time that an earlier try did not need is left for this one.
+                end = start + number * TOKEN_REQUEST_TIMEOUT.total_seconds()
+                while pending:
+                    done, pending = await asyncio.wait(
+                        pending,
+                        timeout=max(0, end - loop.time()),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        break
+                    # Look at all of them: asyncio logs an error nobody looked at.
+                    errors = {task: task.exception() for task in done}
+                    for task, error in errors.items():
+                        if error is None:
+                            return task.result()
+
+                if number == TOKEN_REQUEST_TRIES:
+                    break
+                if pending:
+                    _LOGGER.warning("The Noonlight token endpoint did not answer yet; trying again")
+                elif isinstance(error, (ClientConnectionError, ClientPayloadError, TokenEndpointBusy)):
+                    _LOGGER.warning(
+                        "The Noonlight token request failed (%s); trying again",
+                        error if isinstance(error, TokenEndpointBusy) else type(error).__name__,
+                    )
+                    await asyncio.sleep(TOKEN_RETRY_PAUSE.total_seconds())
+                else:
+                    # It did answer. Asking again would not change that.
+                    break
+            raise error or TimeoutError("The Noonlight token endpoint did not answer")
+        finally:
+            for task in pending:
+                task.cancel()
+
+    async def _async_request_token_once(self, endpoint):
+        """Send one token request and return its response."""
         data = {
             "id": self.config.get(CONF_ID),
             "secret": self.config.get(CONF_SECRET),
         }
         headers = {"Content-Type": "application/json"}
 
-        for tries_left in reversed(range(TOKEN_REQUEST_TRIES)):
-            try:
-                async with asyncio.timeout(TOKEN_REQUEST_TIMEOUT.total_seconds()):
-                    async with self._websession.post(endpoint, json=data, headers=headers) as resp:
-                        token_response = await resp.json()
-                        status = resp.status
-                break
-            except TimeoutError:
-                if not tries_left:
-                    raise
-                _LOGGER.warning("The Noonlight token endpoint did not answer; trying again")
+        async with self._websession.post(endpoint, json=data, headers=headers) as resp:
+            status = resp.status
+            if status == 429 or status >= 500:
+                raise TokenEndpointBusy(f"HTTP {status} from the token endpoint")
+            token_response = await resp.json()
 
         if (
             isinstance(token_response, dict)
-            and "token" in token_response
+            and token_response.get("token")
             and "expires" in token_response
         ):
             return token_response
@@ -556,12 +607,17 @@ class NoonlightIntegration:
 
     def _set_token_response(self, token_response):
         """Normalize and store a token endpoint response."""
-        expires = dt_util.parse_datetime(token_response["expires"])
-        if expires is not None:
-            token_response["expires"] = expires
-        else:
+        try:
+            expires = dt_util.parse_datetime(token_response["expires"])
+        except (TypeError, ValueError):
+            expires = None
+        if expires is None:
             # Failing closed is safer than pretending an invalid expiry is valid.
-            token_response["expires"] = dt_util.utc_from_timestamp(0)
+            expires = dt_util.utc_from_timestamp(0)
+        elif expires.tzinfo is None:
+            # It is compared with the current time, which fails without a zone.
+            expires = expires.replace(tzinfo=dt_util.UTC)
+        token_response["expires"] = expires
 
         self._access_token_response = token_response
 
@@ -1040,7 +1096,7 @@ class NoonlightIntegration:
     async def _async_renew_alarm_token(self, alarm_id):
         """Return a new broker token for an existing alarm, or None.
 
-        Unlike check_api_token this leaves the shared client alone: another
+        Unlike check_api_token this does not replace the stored token: another
         alarm, maybe for another environment, may be being created right now.
         """
         route = self._alarm_routes.get(alarm_id)
@@ -1048,8 +1104,7 @@ class NoonlightIntegration:
             return None
         endpoint = route.get("token_endpoint") or self.config.get(CONF_TOKEN_ENDPOINT)
         try:
-            async with asyncio.timeout(CANCEL_REQUEST_TIMEOUT.total_seconds()):
-                return (await self._async_request_token(endpoint))["token"]
+            return (await self._async_request_token(endpoint))["token"]
         except Exception:
             _LOGGER.exception("Noonlight token renewal for alarm %s failed", alarm_id)
             return None
@@ -1278,11 +1333,10 @@ class NoonlightIntegration:
                     if token and expires and expires - dt_util.utcnow() > CANCEL_TOKEN_MIN_REMAINING:
                         return token
                 configured = self.config.get(CONF_TOKEN_ENDPOINT)
-                async with asyncio.timeout(CANCEL_REQUEST_TIMEOUT.total_seconds()):
-                    renewed = await self.check_api_token(
-                        force_renew=True,
-                        token_endpoint_override=token_endpoint if token_endpoint != configured else None,
-                    )
+                renewed = await self.check_api_token(
+                    force_renew=True,
+                    token_endpoint_override=token_endpoint if token_endpoint != configured else None,
+                )
                 if not renewed:
                     return None
                 return self.access_token
