@@ -135,6 +135,10 @@ TOKEN_REQUEST_TIMEOUT = timedelta(seconds=20)
 TOKEN_REQUEST_TRIES = 2
 TOKEN_RETRY_PAUSE = timedelta(seconds=2)
 
+# How long to wait for token requests that were canceled. They end at once, so
+# this only makes sure that one that does not cannot hold back an alarm.
+TOKEN_CANCEL_TIMEOUT = timedelta(seconds=1)
+
 
 # YAML configuration schema retained for import/backward compatibility. Newer
 # Home Assistant integrations prefer config entries, so async_setup imports YAML
@@ -362,6 +366,12 @@ class TokenEndpointBusy(NoonlightException):
     """The token endpoint, or a proxy before it, has a temporary problem."""
 
 
+def _retrieve_exception(task):
+    """Look at the exception of a finished task, or asyncio logs it as never retrieved."""
+    if not task.cancelled():
+        task.exception()
+
+
 class NoonlightIntegration:
     """Runtime helper for communicating with Noonlight.
 
@@ -531,6 +541,11 @@ class NoonlightIntegration:
         same second try. A slow try goes on when the next one starts, and the
         first good answer counts: an endpoint that always needs longer than
         TOKEN_REQUEST_TIMEOUT must not fail every alarm.
+
+        So two requests can overlap, and the token of the first one may be used
+        after the second one was sent. It is not known whether an endpoint
+        makes a token invalid when it issues the next one. Alarms created at
+        the same time depend on that too.
         """
         loop = asyncio.get_running_loop()
         start = loop.time()
@@ -538,7 +553,9 @@ class NoonlightIntegration:
         try:
             for number in range(1, TOKEN_REQUEST_TRIES + 1):
                 error = None
-                pending.add(asyncio.create_task(self._async_request_token_once(endpoint)))
+                task = asyncio.create_task(self._async_request_token_once(endpoint))
+                task.add_done_callback(_retrieve_exception)
+                pending.add(task)
                 # Time that an earlier try did not need is left for this one.
                 end = start + number * TOKEN_REQUEST_TIMEOUT.total_seconds()
                 while pending:
@@ -549,9 +566,8 @@ class NoonlightIntegration:
                     )
                     if not done:
                         break
-                    # Look at all of them: asyncio logs an error nobody looked at.
-                    errors = {task: task.exception() for task in done}
-                    for task, error in errors.items():
+                    for task in done:
+                        error = task.exception()
                         if error is None:
                             return task.result()
 
@@ -572,9 +588,12 @@ class NoonlightIntegration:
         finally:
             for task in pending:
                 task.cancel()
+            if pending:
+                # Leave no request behind that still uses the connection.
+                await asyncio.wait(pending, timeout=TOKEN_CANCEL_TIMEOUT.total_seconds())
 
     async def _async_request_token_once(self, endpoint):
-        """Send one token request and return its response."""
+        """Send one token request and return its response, if that has a usable token."""
         data = {
             "id": self.config.get(CONF_ID),
             "secret": self.config.get(CONF_SECRET),
@@ -587,23 +606,18 @@ class NoonlightIntegration:
                 raise TokenEndpointBusy(f"HTTP {status} from the token endpoint")
             token_response = await resp.json()
 
-        if (
-            isinstance(token_response, dict)
-            and token_response.get("token")
-            and "expires" in token_response
-        ):
-            return token_response
-
-        # The callers log this. The response may hold a valid token, so name its
-        # fields only.
-        raise NoonlightException(
-            "unexpected token_response: HTTP {}, {}".format(
-                status,
-                f"fields: {sorted(token_response)}"
-                if isinstance(token_response, dict)
-                else type(token_response).__name__,
-            )
-        )
+        # The callers log what is raised here. The response may hold a valid
+        # token, so name its fields only.
+        if not isinstance(token_response, dict):
+            problem = type(token_response).__name__
+        else:
+            problem = f"fields: {sorted(token_response)}"
+            token = token_response.get("token")
+            if not isinstance(token, str) or not token.strip():
+                problem += ", no usable token"
+            elif 200 <= status < 300 and "expires" in token_response:
+                return token_response
+        raise NoonlightException(f"unexpected token_response: HTTP {status}, {problem}")
 
     def _set_token_response(self, token_response):
         """Normalize and store a token endpoint response."""

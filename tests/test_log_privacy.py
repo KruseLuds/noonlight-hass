@@ -63,7 +63,9 @@ def test_yaml_import(tmp_path, caplog):
 
 @pytest.mark.parametrize("answer, status, expected", [
     ({"token": "PRIVATETOKEN", "expires_at": "2099-01-01"}, 200, "HTTP 200, fields: ['expires_at', 'token']"),
-    ({"error": "unknown private-client-id"}, 403, "HTTP 403, fields: ['error']"),
+    ({"error": "unknown private-client-id"}, 403, "HTTP 403, fields: ['error'], no usable token"),
+    ({"token": "PRIVATETOKEN", "expires": "2099-01-01"}, 403, "HTTP 403, fields: ['expires', 'token']"),
+    ({"token": ["PRIVATETOKEN"], "expires": "2099-01-01"}, 200, "fields: ['expires', 'token'], no usable token"),
     (["PRIVATETOKEN"], 200, "HTTP 200, list"),
     ("PRIVATETOKEN", 200, "HTTP 200, str"),
     ("PRIVATETOKEN expires soon", 200, "HTTP 200, str"),
