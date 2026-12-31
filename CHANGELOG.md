@@ -14,7 +14,7 @@
 
 * It is not known whether the token endpoint keeps a token valid when it issues the next one. If it does not, an alarm can be refused when two token requests overlap, and `noonlight_alarm_failed` fires. See the README.
 
-## v1.2.0 (2026-12-28)
+## v1.2.1 (2026-12-31)
 
 ### Added
 
