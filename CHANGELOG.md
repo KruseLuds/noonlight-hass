@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Safety and reliability
+
+* Every token request now gets a second try: also the one before `noonlight.cancel_alarm`, and the one for sensor events. In v1.2.0 only `noonlight.create_alarm` had it.
+* The second try also follows a lost connection and a temporary error (HTTP 429 or 5xx). Before, one of these was enough to lose an alarm.
+* A token endpoint that needs more than 20 seconds each time no longer fails every alarm. The first request goes on while the second one runs, and the first good answer counts. Getting a token still takes about 40 seconds at the latest. That limit is not for the whole action: a cancel can need a token twice.
+* An expiry without a time zone from the token endpoint is read as UTC. Before, the first alarm worked, but every later one until the next restart ended in an error, without a dispatch and without `noonlight_alarm_failed`. An empty or unreadable expiry no longer stops an alarm either.
+* An answer of the token endpoint only counts with a successful HTTP status and a token that is a non-empty text. Before, for example, a 403 with the expected fields passed as a good answer.
+
+### Known limitations
+
+* It is not known whether the token endpoint keeps a token valid when it issues the next one. If it does not, an alarm can be refused when two token requests overlap, and `noonlight_alarm_failed` fires. See the README.
+
 ## v1.2.0 (2026-12-28)
 
 ### Added

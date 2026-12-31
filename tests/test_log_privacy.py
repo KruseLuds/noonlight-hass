@@ -3,8 +3,9 @@
 Uses the fake Noonlight server of test_cancel_alarm.py.
 """
 import logging
+from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from aiohttp import web
@@ -62,11 +63,14 @@ def test_yaml_import(tmp_path, caplog):
 
 @pytest.mark.parametrize("answer, status, expected", [
     ({"token": "PRIVATETOKEN", "expires_at": "2099-01-01"}, 200, "HTTP 200, fields: ['expires_at', 'token']"),
-    ({"error": "unknown private-client-id"}, 403, "HTTP 403, fields: ['error']"),
+    ({"error": "unknown private-client-id"}, 403, "HTTP 403, fields: ['error'], no usable token"),
+    ({"token": "PRIVATETOKEN", "expires": "2099-01-01"}, 403, "HTTP 403, fields: ['expires', 'token']"),
+    ({"token": ["PRIVATETOKEN"], "expires": "2099-01-01"}, 200, "fields: ['expires', 'token'], no usable token"),
     (["PRIVATETOKEN"], 200, "HTTP 200, list"),
     ("PRIVATETOKEN", 200, "HTTP 200, str"),
     ("PRIVATETOKEN expires soon", 200, "HTTP 200, str"),
-    (None, 500, "HTTP 500, NoneType"),
+    (None, 200, "HTTP 200, NoneType"),
+    ("PRIVATETOKEN", 500, "HTTP 500 from the token endpoint"),
 ])
 def test_unexpected_token_response(tmp_path, caplog, answer, status, expected):
     """Logged as an error, so it is in the log with the default settings too."""
@@ -82,7 +86,8 @@ def test_unexpected_token_response(tmp_path, caplog, answer, status, expected):
             await site.start()
             port = site._server.sockets[0].getsockname()[1]
             n = await h.integration(**h.config(**{**PRIVATE, "token_endpoint": f"http://127.0.0.1:{port}/token"}))
-            assert not await n.check_api_token(force_renew=True)
+            with patch.object(integ, "TOKEN_RETRY_PAUSE", timedelta(0)):
+                assert not await n.check_api_token(force_renew=True)
             await runner.cleanup()
     run(go())
     assert_nothing_private(caplog, "PRIVATETOKEN")

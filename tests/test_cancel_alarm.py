@@ -318,7 +318,7 @@ def test_token_renewal_timeout_fires_failed_event(tmp_path):
             assert await n.create_alarm(alarm_types=["police"])
             alarm_id = await created_id(h)
             h.fake.delay = 2
-            with patch.object(integ, "CANCEL_REQUEST_TIMEOUT", timedelta(seconds=0.3)):
+            with patch.object(integ, "TOKEN_REQUEST_TIMEOUT", timedelta(seconds=0.3)):
                 assert not await n.cancel_alarm(alarm_id=alarm_id)
             assert not h.fake.status_posts()
             event, data = await h.last_event()
