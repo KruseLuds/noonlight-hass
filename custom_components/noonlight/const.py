@@ -8,7 +8,7 @@ from noonlight import (
 )
 
 # Integration version shown/used by this fork.
-VERSION = "v1.2.0"
+VERSION = "v1.2.1"
 
 # Home Assistant integration domain.
 DOMAIN = "noonlight"
